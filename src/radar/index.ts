@@ -136,20 +136,25 @@ function rubro(p: Proceso, rubros: string[], a: Ajustes): Evaluado {
   const codigos = p.items.map((i) => i.codigoProducto).filter((c): c is number => c !== null);
   if (!codigos.length) return { valor: a.neutro, razon: "Sin ítems con código UNSPSC (¿listado sin detalle?); factor neutro." };
   // f = max sobre ítems × rubros: 1 si el ítem cae dentro del rubro, si no creditoRubro[k].
+  const tope = Math.max(1, ...a.creditoRubro);
   let mejor = { valor: 0, razon: "Ningún ítem comparte siquiera el segmento UNSPSC con los rubros del perfil." };
-  for (const c of codigos)
+  for (const c of codigos) {
+    const sc = String(c);
     for (const r of rubros) {
-      const k = nivelesComunes(String(c), r);
+      const k = nivelesComunes(sc, r);
       const completo = k === r.length / 2;
       const valor = completo ? 1 : a.creditoRubro[k]!;
-      if (valor > mejor.valor)
+      if (valor > mejor.valor) {
         mejor = {
           valor,
           razon: completo
             ? `El ítem ${c} está dentro del rubro ${r} (${NIVELES[k]}).`
             : `El ítem ${c} comparte ${NIVELES[k]} con el rubro ${r}, pero no ${NIVELES[r.length / 2]}.`,
         };
+        if (mejor.valor >= tope) return mejor;
+      }
     }
+  }
   return mejor;
 }
 
@@ -256,7 +261,12 @@ function indiceVictorias(historial: Proceso[], a: Ajustes): IndiceVictorias {
   for (const x of participaciones(historial, a)) {
     const org = x.proceso.comprador?.codigoOrganismo;
     if (!x.gano || !org) continue;
-    for (const f of familias(x.proceso)) ix.set(`${org}|${f}`, [...(ix.get(`${org}|${f}`) ?? []), x]);
+    for (const f of familias(x.proceso)) {
+      const k = `${org}|${f}`;
+      let lista = ix.get(k);
+      if (!lista) ix.set(k, (lista = []));
+      lista.push(x);
+    }
   }
   return ix;
 }
@@ -366,9 +376,11 @@ export function decidir(procesos: Proceso[], perfil: Perfil, opciones: Omit<Opci
 
   const ds = priorizar(procesos, perfil, opciones).map((o): Decision => {
     const p = o.proceso;
-    const texto = sinTildes([p.nombre, p.descripcion, ...p.items.flatMap((i) => [i.nombre, i.descripcion])].filter(Boolean).join(" "));
-    const palabra = excluir.find((w) => texto.includes(w));
-    if (palabra) return { ...o, accion: "descartar", turno: null, porque: [`Menciona "${palabra}", que tu perfil excluye.`] };
+    if (excluir.length) {
+      const texto = sinTildes([p.nombre, p.descripcion, ...p.items.flatMap((i) => [i.nombre, i.descripcion])].filter(Boolean).join(" "));
+      const palabra = excluir.find((w) => texto.includes(w));
+      if (palabra) return { ...o, accion: "descartar", turno: null, porque: [`Menciona "${palabra}", que tu perfil excluye.`] };
+    }
     for (const v of perfil.vetos ?? []) {
       const f = o.factores.find((x) => x.nombre === v.factor)!;
       if (f.valor < v.minimo) return { ...o, accion: "descartar", turno: null, porque: [`Veto de ${v.factor} (mínimo ${dec(v.minimo)}): ${f.razon}`] };
@@ -391,8 +403,11 @@ export function decidir(procesos: Proceso[], perfil: Perfil, opciones: Omit<Opci
 
   const candidatas = ds.filter((d) => d.accion !== "descartar");
   const n = cap ?? candidatas.length;
-  const cierre = (d: Decision) => Date.parse(d.proceso.fechas.cierre ?? "") || Infinity;
-  const agenda = candidatas.slice(0, n).sort((x, y) => cierre(x) - cierre(y) || y.puntaje - x.puntaje);
+  const agenda = candidatas
+    .slice(0, n)
+    .map((d) => ({ d, cierre: Date.parse(d.proceso.fechas.cierre ?? "") || Infinity }))
+    .sort((x, y) => x.cierre - y.cierre || y.d.puntaje - x.d.puntaje)
+    .map((x) => x.d);
   agenda.forEach((d, i) => (d.turno = i + 1));
   const sinCupo = candidatas.slice(n);
   for (const d of sinCupo) d.porque.push(`No entra en tu capacidad de ${n}: hay ${n} con mejor puntaje.`);
@@ -460,19 +475,31 @@ export function calibrar(procesos: Proceso[], perfil: Perfil, decisiones: Decisi
 
   const fp = P.map((o) => o.factores.map((f) => f.valor));
   const fd = D.map((o) => o.factores.map((f) => f.valor));
+  const puntaje = (f: number[], w: number[]) => {
+    let s = 0;
+    for (let i = 0; i < w.length; i++) s += f[i]! * w[i]!;
+    return s;
+  };
   const acuerdo = (w: number[]) => {
-    const s = (f: number[]) => f.reduce((t, v, i) => t + v * w[i]!, 0);
-    const sd = fd.map(s);
+    const sp = fp.map((f) => puntaje(f, w)).sort((a, b) => a - b);
+    const sd = fd.map((f) => puntaje(f, w)).sort((a, b) => a - b);
     let t = 0;
-    for (const x of fp.map(s)) for (const y of sd) t += x > y ? 1 : x === y ? 0.5 : 0;
-    return t / (fp.length * fd.length);
+    let menores = 0;
+    let iguales = 0;
+    for (const x of sp) {
+      while (menores < sd.length && sd[menores]! < x) menores++;
+      if (iguales < menores) iguales = menores;
+      while (iguales < sd.length && sd[iguales]! === x) iguales++;
+      t += menores + 0.5 * (iguales - menores);
+    }
+    return t / (sp.length * sd.length);
   };
 
   const w0 = P[0]!.factores.map((f) => f.peso);
   let w = w0;
   const inicial = acuerdo(w0);
   let actual = inicial;
-  // ponytail: O(pasos × factores × P × D); sobra para cientos de decisiones. Con decenas de miles, ordenar y contar.
+  // O(pasos × factores × (P + D) log(P + D)): ordena y cuenta con dos punteros.
   for (let paso = 0; paso < 20; paso++) {
     let mejor: { w: number[]; v: number } | null = null;
     for (let i = 0; i < w.length; i++)
@@ -550,7 +577,11 @@ function muestra(codigoProducto: number, compras: CompraAgil[], soloSeleccionada
         if (pr.codigoProducto !== codigoProducto) continue;
         const v = pr.precioUnitario?.clp ?? null;
         if (v === null) omitidos++;
-        else porUnidad.set(u, [...(porUnidad.get(u) ?? []), v]);
+        else {
+          let xs = porUnidad.get(u);
+          if (!xs) porUnidad.set(u, (xs = []));
+          xs.push(v);
+        }
       }
     }
   }
@@ -795,20 +826,49 @@ export const pesos = (n: number) => `$${Math.round(n).toLocaleString("es-CL")}`;
  */
 export function resumenRadar(todos: Proceso[], perfil: Perfil, opciones: { decisiones?: DecisionEquipo[]; ahora?: Date } = {}) {
   const ahora = opciones.ahora ?? new Date();
-  const compras = todos.filter((p) => p.tipo === "compra_agil");
+  // Índice de Compra Ágil por producto con cotización seleccionada: evita recorrer todo el store por cada ítem.
+  const porProducto = new Map<number, CompraAgil[]>();
+  for (const p of todos) {
+    if (p.tipo !== "compra_agil") continue;
+    const vistos = new Set<number>();
+    for (const c of p.cotizaciones) {
+      if (!c.seleccionada) continue;
+      for (const pr of c.productos) {
+        if (pr.codigoProducto === null || vistos.has(pr.codigoProducto)) continue;
+        vistos.add(pr.codigoProducto);
+        let lista = porProducto.get(pr.codigoProducto);
+        if (!lista) porProducto.set(pr.codigoProducto, (lista = []));
+        lista.push(p);
+      }
+    }
+  }
+  const calcularPrecio = (c: number) => {
+    const compras = porProducto.get(c);
+    if (!compras?.length) return null;
+    const costo = perfil.costos?.[String(c)];
+    if (costo !== undefined) {
+      const s = precioSugerido(c, compras, { costo });
+      if (!("insuficiente" in s))
+        return { codigoProducto: c, texto: `${pesos(s.precio)} por ${s.unidad ?? "unidad"}: con ese precio habrías ganado ${s.ganadas} de ${s.n} compras parecidas, margen ${Math.round(s.margen * 100)} %`, detalle: s };
+    }
+    const r = rangoDePrecio(c, compras, { soloSeleccionadas: true });
+    if (!("insuficiente" in r))
+      return { codigoProducto: c, texto: `lo que ganó va de ${pesos(r.p25)} a ${pesos(r.p75)} por ${r.unidad ?? "unidad"} (mediana ${pesos(r.p50)}, n = ${r.n}); pon el costo en el perfil para un precio sugerido`, detalle: r };
+    return null;
+  };
+  type PrecioItem = ReturnType<typeof calcularPrecio>;
+  const cachePrecio = new Map<number, PrecioItem>();
+  const precioDe = (c: number): PrecioItem => {
+    if (!cachePrecio.has(c)) cachePrecio.set(c, calcularPrecio(c));
+    const guardado = cachePrecio.get(c) ?? null;
+    return guardado ? structuredClone(guardado) : null;
+  };
   // Precio del primer ítem con datos: sugerido si el perfil trae su costo, si no el rango de lo que ganó.
   const precio = (d: Decision) => {
     if (d.accion === "descartar") return null;
     for (const c of new Set(d.proceso.items.map((i) => i.codigoProducto).filter((c): c is number => c !== null))) {
-      const costo = perfil.costos?.[String(c)];
-      if (costo !== undefined) {
-        const s = precioSugerido(c, compras, { costo });
-        if (!("insuficiente" in s))
-          return { codigoProducto: c, texto: `${pesos(s.precio)} por ${s.unidad ?? "unidad"}: con ese precio habrías ganado ${s.ganadas} de ${s.n} compras parecidas, margen ${Math.round(s.margen * 100)} %`, detalle: s };
-      }
-      const r = rangoDePrecio(c, compras, { soloSeleccionadas: true });
-      if (!("insuficiente" in r))
-        return { codigoProducto: c, texto: `lo que ganó va de ${pesos(r.p25)} a ${pesos(r.p75)} por ${r.unidad ?? "unidad"} (mediana ${pesos(r.p50)}, n = ${r.n}); pon el costo en el perfil para un precio sugerido`, detalle: r };
+      const p = precioDe(c);
+      if (p) return p;
     }
     return null;
   };

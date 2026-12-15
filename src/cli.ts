@@ -55,7 +55,7 @@ Comandos:
   licitaciones                        Activas, o filtradas con --dia --estado --organismo --proveedor
   oc <codigo>                         Detalle de una orden de compra
   ordenes                             Del día, o filtradas con --dia --estado --organismo --proveedor
-  compra-agil [<codigo>]              Detalle, o listado con --region 13,5 --estado publicada --q texto --desde ISO --max N (100)
+  compra-agil [<codigo>]              Detalle, o listado con --region 13,5 --estado publicada --q texto --desde ISO --hasta ISO --max N (100)
   proveedor <rut>                     Código de empresa de un proveedor
   compradores                         Todos los organismos compradores
   ocds <archivo|url|año> [--max N]    Lee OCDS (.jsonl o .jsonl.gz); no pide ticket
@@ -422,7 +422,12 @@ export async function main(argv: string[], io: IO): Promise<number> {
         if (arg) return salir((await mp.compraAgil.detalle(arg)) ?? noExiste("la Compra Ágil"));
         const max = entero(o.max, 100, "max");
         const region = lista(o.region)?.map(Number);
-        const filtros = { region, estado: lista(o.estado) as Exclude<EstadoCompraAgil, "oc_emitida">[] | undefined, q: o.q, publicadoDesde: o.desde ?? (region || o.estado || o.q ? undefined : diaSantiago()), tamanoPagina: Math.min(50, Math.max(10, max)) };
+        const filtros = {
+          region, estado: lista(o.estado) as Exclude<EstadoCompraAgil, "oc_emitida">[] | undefined, q: o.q,
+          publicadoDesde: o.desde ?? (region || o.estado || o.q || o.hasta ? undefined : diaSantiago()),
+          publicadoHasta: o.hasta?.length === 10 ? `${o.hasta}T23:59:59` : o.hasta,
+          tamanoPagina: Math.min(50, Math.max(10, max)),
+        };
         return salir(await tomar(mp.compraAgil.listar(filtros), max));
       }
       case "mcp": {
@@ -434,7 +439,7 @@ export async function main(argv: string[], io: IO): Promise<number> {
         // Un perfil guardado que no se puede leer no impide arrancar: radar lo pedirá como argumento.
         const perfil = config.perfil ? await leerJson<Perfil>(config.perfil, "perfil").catch((e: Error) => void io.stderr.write(`mercadopublico: ${e.message}\n`)) : undefined;
         // La ruta solo va en los mensajes por stdio: por --http llegaría a clientes remotos.
-        const servidor = crearServidorMcp({ mp, abrirStore: () => storeArchivo(ruta), rutaStore: o.http ? undefined : ruta, perfil: perfil ?? undefined, fetch: io.fetch, tope, version: VERSION });
+        const servidor = crearServidorMcp({ mp, abrirStore: () => storeArchivo(ruta, { reusoMs: 60_000 }), rutaStore: o.http ? undefined : ruta, perfil: perfil ?? undefined, fetch: io.fetch, tope, version: VERSION });
         if (!o.http) {
           if (o.puerto || o.host || o["sin-clave"]) throw new ErrorUso("--puerto, --host y --sin-clave son de --http");
           await servirStdio(servidor, process.stdin, io.stdout);

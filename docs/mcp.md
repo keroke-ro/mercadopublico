@@ -8,6 +8,7 @@ Reglas de diseño:
 
 - **Un solo cliente, una cola serial.** Nunca hay dos consultas en vuelo, aunque el agente llame a dos herramientas a la vez (la API responde 10500 si pasa).
 - **Todo resultado trae `costo`:** `{ consultas, restanteHoy, topeAgente: { limite, usadas } }`. El agente ve cuánto gastó, cuánto le queda al ticket y cuánto le queda de su tope.
+- `costo.consultas` cuenta los intentos de la operación aunque cruce la medianoche. Si la API informa que se acabó la cuota, `restanteHoy` pasa a cero y al agente solo se le atribuyen sus intentos.
 - **Tope diario del agente: `MP_MCP_TOPE`** (1000 por defecto). Al llegar, las herramientas que consultan la API se niegan. El conteo vive en memoria del proceso del servidor: **se reinicia al reiniciarlo**. La cuota real del ticket (10.000) sí queda en disco y se comparte con la CLI.
 - **Los datos personales de funcionarios siempre van ocultos y `raw` nunca se manda.** No hay opción para cambiarlo.
 - **Resultados compactos con URL pública para citar:** `https://www.mercadopublico.cl/...` para licitaciones y órdenes de compra. La URL pública de una Compra Ágil no está confirmada, así que `url` es `null`.
@@ -88,14 +89,18 @@ Las que piden store existen en `mercadopublico mcp` (stdio y `--http`) y se ocul
 
 ### Búsqueda y detalle
 
-- **`search`** busca en licitaciones activas (por nombre, caché de 10 min), Compra Ágil (nombre y descripción) y todo lo que haya en el store. Se exigen todas las palabras; no importan tildes ni mayúsculas. Con `region` se omiten las licitaciones v1, porque la API no filtra por región: queda Compra Ágil y el store. Las órdenes de compra solo se buscan por texto si están en el store; si no, usa `listar`. Ordena primero lo abierto por cierre más próximo, y después lo cerrado del más reciente al más viejo.
+- **`search`** consulta las licitaciones activas, la primera página de Compra Ágil y los procesos del store local. Las órdenes de compra solo admiten búsqueda de texto en el store. El servidor ordena primero lo abierto por cierre más próximo y luego lo cerrado del más reciente al más antiguo.
+  - Para una respuesta sin acceso a la API, usa por ejemplo `{"query":"papel","soloLocal":true}`. Requiere un store configurado y solo cubre lo que hayas sincronizado o importado. Sigue disponible aunque otra consulta esté en curso o se haya agotado el tope del agente.
+  - Para limitar la espera de red, usa por ejemplo `{"query":"papel","esperaApiMs":5000}`. Las fuentes remotas comparten un plazo de 5 segundos desde que empieza a ejecutarse la herramienta. Los resultados disponibles se entregan con las fuentes que faltaron en `notas`. Si fallan todas las fuentes, la herramienta devuelve un error. El límite no incluye la espera de turno del servidor MCP ni el tiempo de leer el store.
+  - `region`, `desde` y `hasta` restringen la búsqueda a Compra Ágil y al store. El listado de licitaciones activas de v1 carece de esos campos. Los límites incluyen ambos días de publicación en Santiago (`AAAA-MM-DD`). En el store se usa la fecha de creación si falta la de publicación. Se omiten los procesos sin ninguna de las dos fechas cuando hay un límite.
+  - El servidor guarda en memoria durante 10 minutos las licitaciones activas y durante 1 minuto los resúmenes de la primera página de Compra Ágil por texto, estado, regiones, fechas y tamaño de página. Siempre relee el store, da prioridad a la API ante duplicados e informa en `notas` si una fuente falló. No memoriza los errores. La caché admite 128 entradas por servidor y descarta primero las usadas hace más tiempo.
 - **`fetch`** detecta la familia por el código: `1509-5-L114` es licitación, `2097-241-SE26` orden de compra, `1057539-228-COT26` Compra Ágil. Si el código no existe en su familia, prueba en la otra (por eso a veces cuesta 2). Devuelve un resumen legible en `text` y el proceso completo en `metadata`. `search` y `fetch` tienen la forma `{ id, title, url }` que pide el deep research de ChatGPT.
 
 ### Trabajos en segundo plano
 
 `sync` y `ocds_importar` responden al tiro con el estado `planificando` y siguen solos. Hay **un trabajo a la vez**: pedir otro mientras corre es un error. El agente consulta con `trabajo_estado` y puede detenerlo con `trabajo_cancelar`; lo ya guardado queda en el store.
 
-- **`sync`** exige `desde` y `maxConsultas`. Antes de lanzar, calcula sin gastar cuánto cuestan solo los listados (un día por fuente de v1, más 1 de Compra Ágil) y se niega si no caben en lo permitido: `maxConsultas`, lo que queda del tope del agente o lo que queda del ticket. La planificación completa ocurre dentro del trabajo y cuenta para `maxConsultas`. Si el plan no cabe, termina `detenido` sin ejecutar nada. Repetirlo con el mismo `desde` retoma donde quedó. Para rangos grandes, usa [`npx mercadopublico sync`](sync.md) en una terminal con `MP_STORE` apuntando al mismo store (ver [Store y variables de entorno](#store-y-variables-de-entorno)).
+- **`sync`** exige `desde` y `maxConsultas`. Antes de lanzar, calcula el costo de los listados pendientes según los cursores de cada fuente y comprueba el presupuesto, el tope del agente y la cuota del ticket. La planificación completa ocurre dentro del trabajo y cuenta para `maxConsultas`. Si el plan no cabe, termina `detenido` sin ejecutar nada. Repetirlo con el mismo `desde` retoma donde quedó. Para rangos grandes, usa [`npx mercadopublico sync`](sync.md) en una terminal con `MP_STORE` apuntando al mismo store (ver [Store y variables de entorno](#store-y-variables-de-entorno)).
 - **`ocds_importar`** lee el archivo OCDS de un año (unos 186 MB, en streaming) y guarda en el store lo que pasa tus filtros. Exige al menos uno de `q`, `comprador` o `rubro`. `max` va de 1 a 20.000 (5.000 por defecto). Cuesta 0 consultas y no cuenta para el tope. No pisa lo que el store ya tiene de la API, que es más fresco. Ver [OCDS](ocds.md).
 
 ### Análisis
@@ -197,7 +202,8 @@ Soporta MCP 2025-03-26, 2025-06-18, 2025-11-25 y 2026-07-28: responde `initializ
 
 ## Límites
 
-- Las herramientas que consultan la API van de a una y a ~1 consulta por segundo. Un `search` o `fetch` tarda segundos; un `sync` de un día, minutos.
+- Las herramientas que consultan la API van de a una y a ~1 consulta por segundo. Un `search` o `fetch` tarda segundos; un `sync` de un día, minutos. `search`, `fetch` y `organismos` toman su turno recién cuando les falta algo en la caché: una respuesta ya guardada sale al tiro aunque otro usuario tenga la API ocupada, con `costo.consultas` en 0.
+- `mercadopublico mcp` abre el store con `reusoMs` de 1 minuto ([Sync](sync.md#stores)): las búsquedas seguidas no vuelven a parsear el archivo mientras nadie lo cambie, a cambio de tenerlo en memoria ese minuto.
 - El tope del agente (`MP_MCP_TOPE`) cuenta lo que gastó este servidor, no lo que gastaste tú con la CLI. El ticket sí es uno solo.
 - El store es un archivo JSON que se reescribe por lotes. Aguanta decenas de miles de procesos; para más, usa el store de Postgres desde código ([Sync](sync.md)).
 - Un trabajo en segundo plano vive en la memoria del servidor. Si lo reinicias, se pierde el estado (lo ya guardado sigue en el store y un nuevo `sync` retoma). Al cerrarse la entrada (stdio) o con Ctrl-C/SIGTERM (`--http`), el servidor aborta el trabajo en curso y suelta el lock del store antes de salir.

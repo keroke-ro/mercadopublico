@@ -216,6 +216,27 @@ describe("parseOrdenCompra", () => {
 });
 
 describe("respuestas de la API", () => {
+  it("distingue un día vacío de un listado incompleto de licitaciones, órdenes o empresas", async () => {
+    const { t } = api('{"Cantidad":1,"Listado":null}');
+    await expect(new Licitaciones(t).activas()).rejects.toMatchObject({ tipo: "respuesta_invalida" });
+    await expect(new OrdenesCompra(t).delDia("2026-10-01")).rejects.toMatchObject({ tipo: "respuesta_invalida" });
+    await expect(new Empresas(t).buscarComprador()).rejects.toMatchObject({ tipo: "respuesta_invalida" });
+    await expect(new Licitaciones(api('{"Cantidad":7,"Listado":[]}').t).activas()).rejects.toMatchObject({ tipo: "respuesta_invalida" });
+    await expect(new OrdenesCompra(api('{"Cantidad":0,"Listado":null}').t).porCodigo("x")).resolves.toBeNull();
+  });
+
+  it("rechaza localmente fechas inexistentes y filtros en blanco", async () => {
+    const { t } = api("{}");
+    const l = new Licitaciones(t), o = new OrdenesCompra(t);
+    for (const p of [
+      l.delDia("2026-13-01"), o.delDia("2026-08-32"), l.porEstado("publicada", { dia: "" }), o.porEstado("todos", { dia: "" }),
+      l.porEstado("" as never), o.porEstado("" as never), l.porEstado(undefined as never), o.porEstado(undefined as never),
+    ]) {
+      await expect(p).rejects.toMatchObject({ tipo: "parametros" });
+    }
+    expect(t.cuota.usadas).toBe(0);
+  });
+
   it("porCodigo devuelve null si el Listado viene vacío", async () => {
     await expect(new Licitaciones(api('{"Cantidad":0,"Listado":[]}').t).porCodigo("x")).resolves.toBeNull();
   });

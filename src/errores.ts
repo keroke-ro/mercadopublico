@@ -1,3 +1,5 @@
+import { entero } from "./util.js";
+
 export type TipoError =
   | "ticket_invalido" // nunca se reintenta
   | "cuota_agotada" // 429 de la API, nunca se reintenta
@@ -19,12 +21,15 @@ export class MercadoPublicoError extends Error {
   readonly status?: number;
   /** Código que entregó la API (p. ej. 10500), si lo hubo. */
   readonly codigo?: number | string;
+  /** Tiempo indicado por Retry-After, en milisegundos, si la API lo envió. */
+  readonly reintentarEnMs?: number;
 
-  constructor(tipo: TipoError, mensaje: string, extra: { status?: number; codigo?: number | string; cause?: unknown } = {}) {
+  constructor(tipo: TipoError, mensaje: string, extra: { status?: number; codigo?: number | string; reintentarEnMs?: number; cause?: unknown } = {}) {
     super(mensaje, { cause: extra.cause });
     this.tipo = tipo;
     this.status = extra.status;
     this.codigo = extra.codigo;
+    this.reintentarEnMs = extra.reintentarEnMs;
   }
 
   get reintentable(): boolean {
@@ -34,9 +39,17 @@ export class MercadoPublicoError extends Error {
 
 const fallo = (m: string) => new MercadoPublicoError("parametros", m);
 
+/** Una respuesta incompleta no puede hacer que el sync marque un día como leído. */
+export function exigirListado(lista: unknown, cantidad: unknown): unknown[] {
+  if (Array.isArray(lista) && (lista.length > 0 || !entero(cantidad))) return lista;
+  if (lista == null && (cantidad === 0 || cantidad === "0")) return [];
+  throw new MercadoPublicoError("respuesta_invalida", "La API v1 no devolvió el listado esperado");
+}
+
 /** "AAAA-MM-DD" que exista en el calendario. */
 export function exigirDia(dia: string, campo = "dia"): string {
-  const ok = typeof dia === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dia) && new Date(`${dia}T00:00:00Z`).toISOString().startsWith(dia);
+  const valor = typeof dia === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dia) ? Date.parse(`${dia}T00:00:00Z`) : NaN;
+  const ok = Number.isFinite(valor) && new Date(valor).toISOString().startsWith(dia);
   if (!ok) throw fallo(`${campo}: se espera una fecha "AAAA-MM-DD" válida (${String(dia)})`);
   return dia;
 }

@@ -49,12 +49,12 @@ Con `Dₗ` y `Dₒ` = días por recorrer de licitaciones y de órdenes (desde el
 
 | | Consultas | Precisión |
 |---|---|---|
-| `planificar` gasta | `Dₗ + Dₒ + 1` (la página 1 de Compra Ágil) | exacto |
+| `planificar` gasta | `Dₗ + Dₒ` más la primera página de Compra Ágil, si corresponde | exacto sin reintentos |
 | licitaciones | `Dₗ + Nₗ + Fₗ + Eₗ` | exacto |
 | órdenes | `Dₒ + Nₒ + Fₒ + Eₒ` | exacto |
-| Compra Ágil | `max(1, P) + R + E꜀` | cota superior |
+| Compra Ágil | `max(1, P) + R + E꜀` si queda rango, solo `E꜀` si ya se cubrió | cota superior |
 
-- `N` = procesos de los listados que hay que pedir: los que no están en el store, más los guardados que no están en un [estado final](#estados-finales). Sin detalle, `N` no se suma: se guarda el ítem del listado, y solo si es nuevo o cambió de estado.
+- `N` cuenta los códigos distintos que faltan en el store o siguen fuera de un [estado final](#estados-finales). Si el mismo código aparece en varios días de movimiento de v1 o ya estaba pendiente, se pide su detalle actual solo una vez por fuente. El plan conserva los listados de cada día. Con `detalle: false` se guarda cada cambio de estado sin pedir detalles, incluso cuando el último listado agotó la cuota.
 - `F` = procesos abiertos que se refrescan (ver `refrescar`); no mueven el cursor.
 - `E` = [pendientes](#pendientes) de vueltas anteriores, 1 consulta c/u. La nota del desglose dice cuántos. Sin detalle no se reintentan.
 - `P` = páginas del listado de Compra Ágil y `R` = resultados totales. Es cota superior porque al ejecutar se saltan los que no cambiaron y los cerrados. Sin detalle, `R` no se suma.
@@ -68,7 +68,7 @@ Con `Dₗ` y `Dₒ` = días por recorrer de licitaciones y de órdenes (desde el
 Cada fuente guarda en el store hasta dónde llegó, para que la siguiente vuelta empiece ahí:
 
 - **Licitaciones y órdenes:** el último día recorrido completo (`"AAAA-MM-DD"`). Hoy nunca se marca, porque el día no ha terminado. Un detalle que falla no frena el cursor: si fue algo pasajero queda [pendiente](#pendientes); si fue algo permanente (`no_encontrado`, `parametros`), solo queda en `errores`. Un registro roto no congela el sync.
-- **Compra Ágil:** la `fechas.ultimoCambio` más reciente vista. El listado se pide con `cambioDesde` = ese cursor y `cambioHasta` = el día después de `hasta`. El cursor recién avanza al terminar todas las páginas.
+- **Compra Ágil** guarda la `fechas.ultimoCambio` más reciente al terminar todas las páginas. El listado va desde ese cursor hasta el inicio del día siguiente a `hasta` en Santiago. Si el cursor ya alcanzó o superó ese límite, solo se procesan los pendientes.
 
 ## Pendientes
 
@@ -108,6 +108,9 @@ await enArchivo.cerrar?.(); // suelta el lock
 ```
 
 `storeArchivo` lee el JSON entero al abrir y lo reescribe una vez por lote (un día o una página), datos y cursor juntos. Sirve hasta unas decenas de miles de procesos; más allá, usa una base de datos.
+
+- **Escribe solo si algo cambió, y por trozos:** fijar un cursor en el valor que ya tiene no reescribe el archivo. El JSON sale en trozos de ~1 MB en vez de armarse entero en memoria (con 30.000 procesos son unos 150 MB).
+- **`reusoMs` (opcional):** `storeArchivo(ruta, { reusoMs: 60_000 })` conserva en memoria lo leído durante ese plazo después de `cerrar()`. Si se vuelve a abrir a tiempo y el archivo no cambió (mismo inodo, tamaño y fecha), no se lee ni se parsea otra vez; el lock se suelta igual al cerrar. Es para procesos que abren y cierran seguido, como el servidor MCP en cada búsqueda. A cambio, el store queda en memoria ese rato y los procesos que entrega un handle son los mismos objetos del siguiente: no los modifiques.
 
 - **Escritura atómica:** escribe a `<ruta>.<pid>.tmp` (uno por proceso), hace fsync y lo renombra. Un corte deja el archivo anterior o el nuevo, nunca uno a medias.
 - **Lock:** al abrir toma `<ruta>.lock` (pid, host y hora; nunca el ticket). Si otro proceso lo tiene, `storeArchivo` falla con un mensaje que lo dice. Mientras el dueño vive, renueva el lock cada minuto. Cuándo se da por abandonado y se toma solo:

@@ -14,13 +14,13 @@ const mp = new MercadoPublico({ ticket: process.env.MP_TICKET! });
 |---|---|---|
 | `ticket` | (obligatorio) | Tu ticket de la API. Va en la URL en la v1 y en un header en la v2. |
 | `conversor` | mindicador.cl; si falla, el Banco Central; y si no, la paridad mensual de ChileCompra | Cómo pasar UF, UTM, USD y EUR a pesos. `false` no convierte. Ver [Modelo](modelo.md#conversores). |
-| `reintentos` | `4` | Reintentos ante 10500, 5xx o corte de red. |
+| `reintentos` | `4` | Máximo ante 10500, 5xx o cortes de red. Un 504 se repite a lo sumo una vez. En búsquedas de texto de Compra Ágil se evita repetir un 504 o un timeout. |
 | `intervaloMs` | `1000` | Mínimo entre el inicio de una consulta y la siguiente a la misma API. La API da 10500 de forma intermitente aun con consultas seriales; con pausa pasa menos (medido: 4 de 10 sin pausa, 3 de 11 con 1 s). `0` desactiva la pausa y el ritmo adaptativo. |
 | `ritmo` | `RITMO`: `{ factor: 2, maximoMs: 8000, exitos: 20, pasoMs: 250 }` | Ritmo adaptativo: ante un 10500 la pausa se multiplica por `factor` hasta `maximoMs`; tras `exitos` consultas seguidas sin 10500 baja `pasoMs` hasta `intervaloMs`. Puedes pasar solo lo que cambias. |
 | `esperaBaseMs` | `1000` | Base del backoff: la espera antes del reintento `n` es al azar entre la mitad y el total de `esperaBaseMs · 2^(n−1)` (1, 2, 4 y 8 s). |
 | `presupuestoReintentos` | `0.3` | Los reintentos no pasan de esta fracción de los últimos 100 intentos. Sin presupuesto, se entrega el error sin esperar. |
 | `circuito` | `CIRCUITO`: `{ umbral: 5, enfriamientoMs: 60000 }` | Circuit breaker de v1 y v2: tras `umbral` caídas seguidas (5xx, red, respuesta inválida), la fuente falla al tiro con `circuito_abierto` durante `enfriamientoMs`. |
-| `timeoutMs` | `30000` | Timeout por consulta. |
+| `timeoutMs` | `30000` | Tiempo por intento, incluida la descarga del cuerpo. Para limitar el tiempo total, incluida la cola, pasa un `signal`. |
 | `limiteDiario` | `10000` | Consultas por día del ticket. |
 | `cuota` | — | `{ dia, usadas }` guardado de una ejecución anterior del mismo día. |
 | `fetch` | `globalThis.fetch` | Para inyectar un `fetch` propio (proxy, tests). |
@@ -28,7 +28,23 @@ const mp = new MercadoPublico({ ticket: process.env.MP_TICKET! });
 
 `mp.salud()` dice, sin gastar consultas, el estado del circuito, las caídas seguidas y la pausa actual de cada fuente (v1, v2 y los conversores de montos). Ver [Resiliencia](resiliencia.md#salud-mpsalud).
 
+### Compartir solicitudes
+
+Reutiliza un cliente por ticket. Las llamadas al mismo GET comparten el trabajo que aún está pendiente, incluidos los reintentos. El orden de los parámetros en la URL no cambia la identidad del pedido. Las páginas, versiones de API y clientes distintos se mantienen separados.
+
+```ts
+const [a, b] = await Promise.all([
+  mp.licitaciones.activas(),
+  mp.licitaciones.porEstado("activas", { signal: AbortSignal.timeout(5000) }),
+]);
+// Si ambas terminan bien, a y b son copias independientes, incluido raw.
+```
+
+En este ejemplo, si vence el plazo de la segunda llamada, `Promise.all` rechaza y la primera sigue en curso. Usa `Promise.allSettled` si quieres leer los resultados por separado. El SDK libera la respuesta al terminar. La siguiente consulta vuelve a la API. La [caché del servidor MCP](mcp.md) es independiente.
+
 ### La cuota entre ejecuciones
+
+`mp.cuota.intentos` cuenta los intentos registrados desde la creación del cliente, incluso si cambia el día. `mp.cuota.intentosHoy` cuenta solo los del día de Santiago. Ambos excluyen el estado inicial y los ajustes por cuota agotada. Para medir una operación en un cliente sin otro tráfico, resta el contador de intentos al empezar del contador al terminar.
 
 `mp.cuota` cuenta lo que gastó este proceso. Para que la cuenta sobreviva, y que no se pierda si el script se cae, usa `cuotaArchivo`. Lee el archivo al abrir y guarda tras cada consulta. Al guardar, suma lo gastado a lo que diga el archivo en ese momento, en vez de sobrescribirlo: así otro proceso con el mismo ticket no pierde su parte. Es lo mismo que usa la CLI.
 
@@ -122,7 +138,8 @@ ca?.ordenCompra; // código o id de la OC; ver nota abajo
 
 Filtros (`FiltrosCompraAgil`): `estado`, `region` (1 a 16), `publicadoDesde`/`publicadoHasta`, `cambioDesde`/`cambioHasta` o `ttlCambioMs`, `q` o `id`, `ordenarPor`, `tamanoPagina` (10 a 50, por defecto 50: la API real rechaza menos de 10) y `rutOrganismo`. Las fechas aceptan `Date` o ISO; sin offset se leen como hora de Santiago. Hace falta al menos un filtro que llegue a la API (todos menos `ordenarPor`, `tamanoPagina` y `rutOrganismo`): sin ninguno, la API responde 500. `estado` no acepta `oc_emitida`, porque la API lo rechaza.
 
-- Las combinaciones que la API rechaza (`q` con `id`, `ttlCambioMs` con `cambioDesde`) y los valores fuera de rango (`region`, `tamanoPagina`, fechas inválidas, estados desconocidos) fallan en local con `parametros`, sin gastar consulta.
+- El SDK valida los filtros antes de gastar cuota. Rechaza fechas inválidas o invertidas, páginas inferiores a 1, texto vacío, intervalos de cambio no positivos y combinaciones incompatibles como `q` con `id` o `ttlCambioMs` con cualquiera de los dos límites de cambio.
+- Si tienes el código exacto usa `mp.compraAgil.detalle(codigo)`. Para explorar resultados pide primero una `pagina` y mira `totalPaginas` antes de recorrerlas todas. Una búsqueda por `q` puede agotar el tiempo del servidor incluso con fechas acotadas.
 - `rutOrganismo` no existe en la API: se filtra después de bajar cada página y no ahorra consultas. Combínalo con `region`.
 - `codigo_orden_compra` llega en `null` aunque la OC exista. `ordenCompra` usa `id_orden_compra` cuando falta el código.
 - `detalle` devuelve `null` si el código no existe, igual que `porCodigo` en la v1.
@@ -142,7 +159,7 @@ codigos.regionCodigo("Región Metropolitana de Santiago"); // 13
 
 ## Errores
 
-Todo error de la API o de la cuota es un `MercadoPublicoError` con `tipo`, `status` (HTTP), `codigo` (el de la API, p. ej. 10500) y `reintentable`.
+Todo error de la API o de la cuota es un `MercadoPublicoError` con `tipo`, `status` (HTTP), `codigo` (el de la API, p. ej. 10500) y `reintentable`. El campo opcional `reintentarEnMs` informa la pausa solicitada por el servidor. El tipo indica si la falla puede ser transitoria. El presupuesto, la cuota y la clase de consulta determinan si el SDK vuelve a intentarlo.
 
 ```ts
 import { MercadoPublicoError } from "mercadopublico";
@@ -159,7 +176,7 @@ try {
 | `tipo` | Cuándo | ¿Se reintenta? |
 |---|---|---|
 | `ticket_invalido` | Falta el ticket, 401, 403 o un mensaje que habla del ticket | No |
-| `cuota_agotada` | 429 de la API o un mensaje de límite o cuota | No |
+| `cuota_agotada` | 429 de v2 o mensaje de cuota agotada | No |
 | `cuota_insuficiente` | El SDK se negó antes de gastar: la operación no cabe en lo que queda hoy | No |
 | `simultaneas` | Código 10500: dos consultas a la vez | Sí |
 | `no_encontrado` | 404 | No |

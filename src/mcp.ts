@@ -3,13 +3,14 @@
 // y a los stateless de 2026-07-28 (con `server/discover` y `_meta`). El bucle stdio vive en cli.ts.
 import { MercadoPublicoError } from "./errores.js";
 import { diaSantiago, sumarDias } from "./fecha.js";
+import { enFila } from "./http.js";
 import { ocultarPersonales, type CompraAgil, type MercadoPublico, type Proceso, type Proveedor, type Store } from "./index.js";
 import { MUESTRA_MINIMA, competidores, precioSugerido, proximasCompras, rangoDePrecio, resumenRadar, pesos, type Perfil } from "./radar/index.js";
 import { leerOcds, urlOcds } from "./ocds.js";
 import { PROMPTS, obtenerPrompt } from "./mcp-prompts.js";
 import { OCULTO, esPersonaNatural } from "./personales.js";
 import { ESTADOS_FILTRO_LICITACION, ESTADO_FILTRO_OC, REGION, familiaDesdeCodigo, urlPublica } from "./v1/codigos.js";
-import type { FuenteSync } from "./sync.js";
+import { rangoListado, type FuenteSync } from "./sync.js";
 import type { EstadoCompraAgil } from "./v2/parse.js";
 
 export const VERSIONES = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
@@ -49,7 +50,7 @@ interface Ctx {
   fetch?: typeof fetch;
   /** Una sola apertura del store a la vez (`storeArchivo` toma un lock: dos handles a la vez se estorban). */
   exclusivo<T>(f: () => Promise<T>): Promise<T>;
-  /** ponytail: caché por proceso, sin LRU; las claves son pocas (activas, compradores y los detalles pedidos). */
+  /** Caché en memoria de resultados correctos, acotada por servidor. */
   cacheado<T>(clave: string, ttlMs: number, f: () => Promise<T>): Promise<T>;
   topeAgente(): { limite: number; usadas: number };
   /** Último trabajo en segundo plano (en curso o ya terminado). */
@@ -81,16 +82,6 @@ interface Trabajo {
 /** Cómo terminó un trabajo. */
 type Salida = Pick<Trabajo, "estado"> & Partial<Pick<Trabajo, "mensaje" | "resultado">>;
 
-/** Ejecuta de a una las funciones que recibe, en orden de llegada; que una falle no frena a las demás. */
-const enFila = () => {
-  let cola: Promise<unknown> = Promise.resolve();
-  return <T>(f: () => Promise<T>): Promise<T> => {
-    const r = cola.then(f);
-    cola = r.catch(() => {});
-    return r;
-  };
-};
-
 const enCurso = (t: Trabajo | undefined): t is Trabajo => t?.estado === "planificando" || t?.estado === "ejecutando";
 const vista = ({ abort: _a, store: _s, listo: _l, ...t }: Trabajo) => t;
 
@@ -102,8 +93,10 @@ interface Herramienta {
   outputSchema?: Objeto;
   annotations: { readOnlyHint: boolean; destructiveHint?: false; idempotentHint: true; openWorldHint: boolean };
   requiereStore?: true;
-  /** Abierta al mundo pero sin gastar cuota (descarga de OCDS): ni cuenta para el tope del agente ni va en la cola de la API. */
-  sinCuota?: true;
+  /** Las lecturas locales y las descargas de OCDS no cuentan para el tope ni esperan en la cola de la API. */
+  sinCuota?: true | ((a: Args) => boolean);
+  /** Solo llega a la API por `c.cacheado`: espera su turno en la cola recién cuando algo falta en la caché. */
+  porCache?: true;
   ejecutar(a: Args, c: Ctx): Promise<Objeto>;
 }
 
@@ -163,6 +156,14 @@ const calza = (ps: string[], s: string | null) => {
   return ps.every((p) => n.includes(p));
 };
 
+/** Nombre y descripción ya normalizados, por proceso: mientras el store entregue los mismos objetos (un trabajo en curso, `reusoMs`), se normaliza una sola vez. */
+const textos = new WeakMap<Proceso, string>();
+const calzaProceso = (ps: string[], p: Proceso) => {
+  let n = textos.get(p);
+  if (n === undefined) textos.set(p, (n = norm(`${p.nombre} ${p.descripcion ?? ""}`)));
+  return ps.every((x) => n.includes(x));
+};
+
 const ESTADOS_LISTADO = [...new Set([...ESTADOS_FILTRO_LICITACION, ...Object.keys(ESTADO_FILTRO_OC)])];
 const ETIQUETA = { licitacion: "Licitación", orden_compra: "Orden de compra", compra_agil: "Compra Ágil" } as const;
 const FUENTES: string[] = ["licitaciones", "ordenes", "compra_agil"];
@@ -172,7 +173,9 @@ const MAX_OCDS = 20_000;
 const LOTE_OCDS = 500;
 const MS_ACTIVAS = 600_000;
 const MS_COMPRADORES = 86_400_000;
-const activas = (c: Ctx) => c.cacheado("activas", MS_ACTIVAS, () => c.mp.licitaciones.activas());
+const MS_BUSQUEDA_CA = 60_000;
+const MAX_CACHE = 128;
+const activas = (c: Ctx, signal?: AbortSignal) => c.cacheado("activas", MS_ACTIVAS, () => c.mp.licitaciones.activas({ signal }));
 
 const fila = (p: Proceso, fuente: string) => ({
   id: p.codigo,
@@ -284,14 +287,18 @@ const HERRAMIENTAS: Herramienta[] = [
     title: "Buscar procesos de compra",
     description:
       "Busca por palabras en licitaciones activas (nombre), Compra Ágil (nombre y descripción) y, si hay store local, en todo lo sincronizado (única forma de buscar órdenes de compra por texto). " +
-      "Cuesta 0 a 2 consultas (licitaciones activas se cachean 10 min, Compra Ágil 1). Úsala primero para encontrar códigos y luego `fetch` para el detalle. " +
-      "Las licitaciones v1 no se pueden filtrar por región: con `region` solo se busca en Compra Ágil y el store.",
+      "Cuesta 0 a 2 consultas (caché de 10 min para licitaciones activas y 1 min para la misma búsqueda de Compra Ágil). Úsala primero para encontrar códigos y luego `fetch` para el detalle. " +
+      "Con región o fechas de publicación solo se busca en Compra Ágil y el store. Con `soloLocal` se buscan únicamente los datos guardados, sin esperar a la API.",
     inputSchema: {
       type: "object",
       properties: {
         query: { type: "string", description: "Palabras a buscar; se exigen todas, sin importar tildes ni mayúsculas" },
         tipo: { type: "string", enum: ["licitacion", "compra_agil", "orden_compra"], description: "Restringe la búsqueda a una familia; sin esto, todas" },
         region: { type: "array", items: { type: "integer", minimum: 1, maximum: 16 }, description: "Regiones (13 = Metropolitana); excluye las licitaciones v1" },
+        desde: { type: "string", description: "Primer día de publicación, AAAA-MM-DD en Santiago. En el store se usa la creación si falta la publicación." },
+        hasta: { type: "string", description: "Último día de publicación incluido, AAAA-MM-DD en Santiago" },
+        soloLocal: { type: "boolean", description: "Busca solo en el store local, con 0 consultas. Requiere un store configurado." },
+        esperaApiMs: { type: "integer", minimum: 1, maximum: 2147483647, description: "Plazo conjunto en ms para las fuentes remotas. Al vencer devuelve los resultados disponibles y avisa en notas." },
         estado: { type: "string", description: "Estado del proceso, p. ej. publicada (por defecto en Compra Ágil), cerrada, adjudicada" },
         max: { type: "integer", minimum: 1, maximum: 100, description: "Máximo de resultados (20 por defecto)" },
       },
@@ -325,69 +332,95 @@ const HERRAMIENTAS: Herramienta[] = [
       required: ["results"],
     },
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+    sinCuota: (a) => a.soloLocal === true,
+    porCache: true,
     async ejecutar(a, c) {
-      const query = texto(a, "query", true);
+      const query = texto(a, "query", true).trim();
       const tipo = texto(a, "tipo");
-      if (tipo && !(tipo in ETIQUETA)) throw new ErrorUso("`tipo` debe ser licitacion, compra_agil u orden_compra");
+      if (tipo && !Object.hasOwn(ETIQUETA, tipo)) throw new ErrorUso("`tipo` debe ser licitacion, compra_agil u orden_compra");
       const region = regiones(a);
+      const desde = diaArg(a, "desde");
+      const hasta = diaArg(a, "hasta");
+      if (desde && hasta && desde > hasta) throw new ErrorUso("`desde` no puede ser posterior a `hasta`");
+      const { soloLocal } = a;
+      if (soloLocal !== undefined && typeof soloLocal !== "boolean") throw new ErrorUso("`soloLocal` debe ser true o false");
+      if (soloLocal && !c.abrirStore) throw new ErrorUso("`soloLocal` requiere un store local configurado");
       const estado = texto(a, "estado");
       const max = entero(a, "max", 20, 100);
       const ps = palabras(query);
       if (!ps.length) throw new ErrorUso("`query` necesita al menos una palabra de 2 letras o más");
 
       const notas: string[] = [];
-      let fuentes = 0;
+      const plazo = a.esperaApiMs === undefined ? undefined : entero(a, "esperaApiMs", 0, 2_147_483_647);
+      const signal = !soloLocal && plazo ? AbortSignal.timeout(plazo) : undefined;
       let fallos = 0;
       let ultimo: unknown;
       const fuente = async (nombre: string, f: () => Promise<Fila[]>) => {
-        fuentes++;
         try {
           return await f();
         } catch (e) {
           fallos++;
-          ultimo = e;
-          notas.push(`${nombre}: ${e instanceof Error ? e.message : String(e)}`);
+          const error = signal?.aborted && e instanceof MercadoPublicoError && e.tipo === "cancelada"
+            ? new ErrorUso(`Se agotó el plazo de ${plazo} ms para consultar la API`)
+            : e;
+          ultimo = error;
+          notas.push(`${nombre}: ${error instanceof Error ? error.message : String(error)}`);
           return [];
         }
       };
 
-      const api: Fila[] = [];
-      if (!tipo || tipo === "licitacion") {
+      // Iniciar juntas las lecturas permite aprovechar las pausas de la otra API y leer el store
+      // durante la espera. El transporte serializa la red y Promise.all conserva la prioridad.
+      const lecturas: Promise<Fila[]>[] = [];
+      if (!soloLocal && (!tipo || tipo === "licitacion")) {
         if (region) notas.push("Las licitaciones v1 no se pueden filtrar por región: se omitieron; se buscó solo en Compra Ágil y el store.");
-        else api.push(...(await fuente("licitaciones activas", async () => (await activas(c)).filter((p) => calza(ps, p.nombre) && (!estado || p.estado === estado)).map((p) => fila(p, "api_v1")))));
+        else if (desde || hasta) notas.push("Se omitieron las licitaciones activas de la API v1 porque su listado carece de fecha de publicación.");
+        else lecturas.push(fuente("licitaciones activas", async () => (await activas(c, signal)).filter((p) => calza(ps, p.nombre) && (!estado || p.estado === estado)).map((p) => fila(p, "api_v1"))));
       }
-      if (!tipo || tipo === "compra_agil") {
-        api.push(
-          ...(await fuente("Compra Ágil", async () => {
-            const filtros = { q: query, region, estado: [(estado ?? "publicada") as Exclude<EstadoCompraAgil, "oc_emitida">], tamanoPagina: Math.min(50, Math.max(10, max)) };
-            const pag = await c.mp.compraAgil.pagina(filtros, 1);
-            if (pag.totalResultados > pag.items.length) notas.push(`Compra Ágil: ${pag.totalResultados} resultados en la API, solo se trajo la primera página (${pag.items.length}); afina la búsqueda.`);
-            return pag.items.map((p) => fila(p, "api_v2"));
-          })),
+      if (!soloLocal && (!tipo || tipo === "compra_agil")) {
+        lecturas.push(
+          fuente("Compra Ágil", async () => {
+            const filtros = {
+              q: query, region: region && [...new Set(region)].sort((a, b) => a - b),
+              publicadoDesde: desde, publicadoHasta: hasta && `${hasta}T23:59:59`,
+              estado: [(estado ?? "publicada") as Exclude<EstadoCompraAgil, "oc_emitida">],
+              tamanoPagina: Math.min(50, Math.max(10, max)),
+            };
+            const { total, filas } = await c.cacheado(`ca:${JSON.stringify(filtros)}`, MS_BUSQUEDA_CA, async () => {
+              const pag = await c.mp.compraAgil.pagina(filtros, 1, { signal });
+              return { total: pag.totalResultados, filas: pag.items.map((p) => fila(p, "api_v2")) };
+            });
+            if (total > filas.length) notas.push(`Compra Ágil: ${total} resultados en la API, solo se trajo la primera página (${filas.length}); afina la búsqueda.`);
+            return filas.map((f) => ({ ...f }));
+          }),
         );
       }
-      const local: Fila[] = [];
       if (tipo === "orden_compra" && !c.abrirStore) notas.push("Las órdenes de compra solo se buscan en un store local (no hay uno configurado): usa `listar` con tipo ordenes para ver las de un día.");
       if (c.abrirStore) {
-        local.push(
-          ...(await fuente("store local", () =>
+        lecturas.push(
+          fuente("store local", () =>
             enStore(c, async (s) => {
               const r: Fila[] = [];
               for await (const p of s.todos()) {
                 if (tipo && p.tipo !== tipo) continue;
                 if (estado && p.estado !== estado) continue;
                 if (region && !region.includes(p.comprador?.region ?? -1)) continue;
-                if (calza(ps, `${p.nombre} ${p.descripcion ?? ""}`)) r.push(fila(p, "store"));
+                if (desde || hasta) {
+                  const dia = (p.fechas.publicacion ?? p.fechas.creacion)?.slice(0, 10);
+                  if (!dia || (desde && dia < desde) || (hasta && dia > hasta)) continue;
+                }
+                if (calzaProceso(ps, p)) r.push(fila(p, "store"));
               }
               return r;
             }),
-          )),
+          ),
         );
       }
-      if (fuentes && fallos === fuentes) throw ultimo;
+      const lotes = await Promise.all(lecturas);
+      if (lecturas.length && fallos === lecturas.length) throw ultimo;
 
       const unicos = new Map<string, Fila>();
-      for (const f of [...api, ...local]) if (!unicos.has(f.id)) unicos.set(f.id, f);
+      for (const lote of lotes) for (const f of lote) if (!unicos.has(f.id)) unicos.set(f.id, f);
       const todas = [...unicos.values()].sort(porCierre);
       return { results: todas.slice(0, max), total: todas.length, notas };
     },
@@ -409,11 +442,12 @@ const HERRAMIENTAS: Herramienta[] = [
       required: ["id", "title", "text", "url"],
     },
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+    porCache: true,
     async ejecutar(a, c) {
       const id = texto(a, "id", true).trim();
       const familia = familiaDesdeCodigo(id);
       if (!familia) throw new ErrorUso(`"${id}" ${MSG_NO_CODIGO}`);
-      return c.cacheado(`fetch:${id}`, MS_ACTIVAS, async () => {
+      const proceso = await c.cacheado(`fetch:${id}`, MS_ACTIVAS, async () => {
         const buscar = {
           licitacion: () => c.mp.licitaciones.porCodigo(id),
           orden_compra: () => c.mp.ordenes.porCodigo(id),
@@ -427,6 +461,7 @@ const HERRAMIENTAS: Herramienta[] = [
         const { raw: _, ...metadata } = limpio;
         return { id: p.codigo, title: p.nombre, text: resumen(limpio), url: urlPublica(p.tipo, p.codigo), metadata };
       });
+      return structuredClone(proceso);
     },
   },
   {
@@ -464,9 +499,10 @@ const HERRAMIENTAS: Herramienta[] = [
       let ps: Proceso[];
       if (organismo) ps = await api.porOrganismo(organismo, { dia: dia ?? diaSantiago() });
       else if (proveedor) ps = await api.porProveedor(proveedor, { dia: dia ?? diaSantiago() });
+      else if (tipo === "licitaciones" && !dia && (!estado || estado === "activas")) ps = await activas(c);
       else if (estado) ps = await api.porEstado(e, { dia });
       else if (dia) ps = await api.delDia(dia);
-      else ps = tipo === "licitaciones" ? await activas(c) : await c.mp.ordenes.porEstado("todos");
+      else ps = await c.mp.ordenes.porEstado("todos");
       const resultados = ps.slice(0, max).map((p) => ({ codigo: p.codigo, nombre: p.nombre, estado: p.estado, cierre: p.fechas.cierre, url: urlPublica(p.tipo, p.codigo) }));
       return { resultados, total: ps.length, mostrados: resultados.length, truncado: ps.length > max };
     },
@@ -483,6 +519,7 @@ const HERRAMIENTAS: Herramienta[] = [
       },
     },
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+    porCache: true,
     async ejecutar(a, c) {
       const query = texto(a, "query");
       const max = entero(a, "max", 50, 500);
@@ -674,21 +711,15 @@ const HERRAMIENTAS: Herramienta[] = [
         const store = await abrir(c);
         let lanzado = false;
         try {
-          // Lo que cuestan solo los listados, sin pedir nada: un día por fuente v1 desde su cursor, más 1 de Compra Ágil (como Sync.planificar).
+          // El mismo cálculo de días pendientes que en Sync.planificar, sin pedir nada.
           const dias: Record<string, number> = {};
-          for (const x of fuentes) {
-            if (x === "compra_agil") continue;
-            const cur = await store.cursor(x);
-            let n = 0;
-            for (let d = cur && cur >= desde ? sumarDias(cur, 1) : desde; d <= hasta; d = sumarDias(d, 1)) n++;
-            dias[x] = n;
-          }
-          const listado = Object.values(dias).reduce((s, n) => s + n, 0) + (fuentes.includes("compra_agil") ? 1 : 0);
+          for (const x of fuentes) dias[x] = rangoListado(x, await store.cursor(x), desde, hasta).consultas;
+          const listado = Object.values(dias).reduce((s, n) => s + n, 0);
           const tope = c.topeAgente();
           const permitido = Math.min(maxConsultas, tope.limite - tope.usadas, c.mp.cuota.restante);
           if (listado > permitido)
             throw new ErrorUso(
-              `Solo listar ${desde} a ${hasta} cuesta ${listado} consultas (${dias.licitaciones ?? 0} días de licitaciones + ${dias.ordenes ?? 0} de órdenes + ${fuentes.includes("compra_agil") ? 1 : 0} de Compra Ágil) ` +
+              `Solo listar ${desde} a ${hasta} cuesta ${listado} consultas (${dias.licitaciones ?? 0} días de licitaciones + ${dias.ordenes ?? 0} de órdenes + ${dias.compra_agil ?? 0} de Compra Ágil) ` +
                 `y hay ${permitido} disponibles (maxConsultas ${maxConsultas}, tope del agente ${tope.limite - tope.usadas}, ticket ${c.mp.cuota.restante}). ` +
                 `Prueba un rango más corto o, en una terminal, \`${enTerminal(c)}\`.`,
             );
@@ -791,22 +822,6 @@ async function detener(t: Trabajo): Promise<void> {
   clearTimeout(fin!);
 }
 
-/**
- * Consultas gastadas desde la lectura anterior. La cuota se reinicia a medianoche de Santiago: si cambió el día (o `usadas`
- * bajó), lo de hoy es todo lo que marca ahora. ponytail: lo gastado antes de medianoche en esa misma ventana no se ve; la ventana es una llamada o un paso del sync.
- */
-function medidor(mp: MercadoPublico): () => number {
-  let dia = mp.cuota.toJSON().dia;
-  let ultimo = mp.cuota.usadas;
-  return () => {
-    const hoy = mp.cuota.toJSON().dia;
-    const usadas = mp.cuota.usadas;
-    const delta = hoy !== dia || usadas < ultimo ? usadas : usadas - ultimo;
-    [dia, ultimo] = [hoy, usadas];
-    return delta;
-  };
-}
-
 /** Un solo trabajo a la vez, de cualquier tipo. */
 function libre(c: Ctx) {
   const actual = c.trabajo();
@@ -826,11 +841,10 @@ function diaArg(a: Args, k: string, obligatorio = false) {
 /** El cuerpo del trabajo `sync`: planifica, revisa que el plan quepa y ejecuta. Nunca corre dentro de `enCola`. */
 async function correrSync(c: Ctx, j: Trabajo, p: { desde: string; hasta: string; fuentes: FuenteSync[]; maxConsultas: number }): Promise<Salida> {
   const { mp } = c;
-  const medir = medidor(mp);
-  let gastadas = 0; // acumulado por pasos: `mp.cuota.usadas` vuelve a 0 a medianoche
+  const inicio = mp.cuota.intentos;
   const topes = () => {
     const t = c.topeAgente();
-    gastadas += medir();
+    const gastadas = mp.cuota.intentos - inicio;
     return { maxConsultas: p.maxConsultas - gastadas, agente: t.limite - t.usadas, ticket: mp.cuota.restante };
   };
   const { signal } = j.abort;
@@ -838,7 +852,7 @@ async function correrSync(c: Ctx, j: Trabajo, p: { desde: string; hasta: string;
   const plan = await mp.sync.planificar({ desde: p.desde, hasta: p.hasta, fuentes: p.fuentes, store: j.store, signal });
   const { consultas, gastadas: delPlan, margenReintentos, cabeHoy, desglose } = plan;
   j.plan = { consultas, gastadas: delPlan, margenReintentos, cabeHoy, desglose };
-  const falta = consultas - delPlan + (margenReintentos ?? 0);
+  const falta = consultas - plan.listadas + (margenReintentos ?? 0);
   const t = topes();
   if (falta > Math.min(...Object.values(t)))
     return {
@@ -948,24 +962,33 @@ export function crearServidorMcp(op: { mp: MercadoPublico; abrirStore?: () => Pr
   // radar-diario usa `radar`, que necesita store.
   const prompts = PROMPTS.filter((p) => p.name !== "radar-diario" || abrirStore);
 
-  const cache = new Map<string, { vence: number; v: Promise<unknown> }>();
-  const cacheado = <T>(clave: string, ttlMs: number, f: () => Promise<T>): Promise<T> => {
+  // Las herramientas que consultan ya pasan por enCola. Guardar solo resultados, desde
+  // que llegan, para que una respuesta lenta o fallida no consuma la vigencia de la siguiente.
+  const cache = new Map<string, { vence: number; valor: unknown }>();
+  const vigente = (clave: string) => {
     const e = cache.get(clave);
-    if (e && e.vence > Date.now()) return e.v as Promise<T>;
-    const v = f();
-    cache.set(clave, { vence: Date.now() + ttlMs, v });
-    v.catch(() => cache.delete(clave));
-    return v;
+    if (!e) return undefined;
+    cache.delete(clave);
+    if (e.vence <= Date.now()) return undefined;
+    cache.set(clave, e); // más reciente
+    return e;
+  };
+  const cacheado = async <T>(clave: string, ttlMs: number, f: () => Promise<T>): Promise<T> => {
+    const e = vigente(clave);
+    if (e) return e.valor as T;
+    const valor = await f();
+    if (cache.size >= MAX_CACHE) cache.delete(cache.keys().next().value!);
+    cache.set(clave, { vence: Date.now() + ttlMs, valor });
+    return valor;
   };
 
-  // El gasto del agente es todo lo que este servidor consultó hoy (herramientas y trabajo en segundo plano): el delta global de
-  // `mp.cuota.usadas` desde que arrancó, que se reinicia con el día. ponytail: vive en memoria y se reinicia con el servidor; lo
-  // de la CLI no se descuenta aquí (la cuota real del ticket sí es compartida vía cuotaArchivo).
-  const gasto = { dia: mp.cuota.toJSON().dia, base: mp.cuota.usadas };
+  // El tope del agente cuenta los intentos de este cliente desde que arrancó el servidor.
+  // Un 429 agota el saldo del ticket sin cargarle al agente lo que se gastó en otra parte.
+  const gasto = { dia: mp.cuota.toJSON().dia, base: mp.cuota.intentosHoy };
   const topeAgente = () => {
     const hoy = mp.cuota.toJSON().dia;
     if (gasto.dia !== hoy) Object.assign(gasto, { dia: hoy, base: 0 });
-    return { limite, usadas: Math.max(0, mp.cuota.usadas - gasto.base) };
+    return { limite, usadas: Math.max(0, mp.cuota.intentosHoy - gasto.base) };
   };
 
   const exclusivo = enFila();
@@ -993,28 +1016,52 @@ export function crearServidorMcp(op: { mp: MercadoPublico; abrirStore?: () => Pr
   };
   const ctx: Ctx = { mp, abrirStore, rutaStore: op.rutaStore, perfil: op.perfil, exclusivo, fetch: op.fetch, cacheado, topeAgente, trabajo: () => trabajo, storeTrabajo: () => (enCurso(trabajo) ? trabajo.store : undefined), lanzar };
 
-  // Las herramientas que consultan la API van de a una: así el delta de `mp.cuota.usadas` es de esa llamada y no de otra.
+  // Las herramientas que consultan la API van de a una para poder medir sus intentos. Las `porCache` toman el turno
+  // recién al faltar algo en la caché: una respuesta ya guardada no espera detrás de una consulta lenta de otro usuario.
   const enCola = enFila();
+  const msgTope = `Se alcanzó el tope diario del agente (${limite} consultas a la API). Para seguir, corre \`npx mercadopublico …\` en una terminal o sube MP_MCP_TOPE y reinicia el servidor.`;
 
   const completo = (r: Objeto) => ({ resultType: "complete", ...r, _meta: { [META_INFO]: info } });
   const fallo = (m: string, costo: Objeto) => ({ content: [{ type: "text", text: `${m} (costo: ${costo.consultas} consultas)` }], structuredContent: { costo }, isError: true });
 
-  async function ejecutar(h: Herramienta, args: Args) {
-    const abierta = h.annotations.openWorldHint && !h.sinCuota;
-    const medir = medidor(mp);
+  async function ejecutar(h: Herramienta, args: Args, abierta: boolean) {
+    let inicio: number | undefined; // intentos al tomar el turno; sin turno no hubo consultas
+    let soltar: (() => void) | undefined;
+    let turno: Promise<void> | undefined;
+    const tomar = () =>
+      (turno ??= new Promise<void>((ok, no) => {
+        void enCola(() => new Promise<void>((fin) => {
+          soltar = fin;
+          inicio = mp.cuota.intentos;
+          if (topeAgente().usadas >= limite) no(new ErrorUso(msgTope));
+          else ok();
+        }));
+      }));
+    const c: Ctx = abierta && h.porCache
+      ? { ...ctx, cacheado: async (clave, ttlMs, f) => {
+          const e = vigente(clave);
+          if (e) return e.valor as never;
+          await tomar();
+          return cacheado(clave, ttlMs, f); // otra llamada pudo llenarla mientras esperaba
+        } }
+      : ctx;
     const conTrabajo = enCurso(trabajo) && trabajo.tipo === "sync"; // sus consultas se mezclan con las de esta llamada en el delta
     let datos: Objeto | undefined;
     let error: string | undefined;
     try {
-      if (abierta && topeAgente().usadas >= limite)
-        throw new ErrorUso(`Se alcanzó el tope diario del agente (${limite} consultas a la API). Para seguir, corre \`npx mercadopublico …\` en una terminal o sube MP_MCP_TOPE y reinicia el servidor.`);
-      datos = await h.ejecutar(args, ctx);
+      if (abierta) {
+        if (topeAgente().usadas >= limite) throw new ErrorUso(msgTope);
+        if (!h.porCache) await tomar();
+      }
+      datos = await h.ejecutar(args, c);
     } catch (e) {
       if (!(e instanceof ErrorUso || e instanceof MercadoPublicoError)) throw e;
       error = e.message;
+    } finally {
+      void turno?.then(() => soltar!(), () => soltar!());
     }
     // La cuota cuenta cada intento, también los que fallan; el error también informa su costo.
-    const costo = { consultas: abierta ? medir() : 0, restanteHoy: mp.cuota.restante, topeAgente: topeAgente(), ...(conTrabajo && abierta && { nota: "incluye consultas del trabajo en curso" }) };
+    const costo = { consultas: inicio === undefined ? 0 : mp.cuota.intentos - inicio, restanteHoy: mp.cuota.restante, topeAgente: topeAgente(), ...(conTrabajo && abierta && { nota: "incluye consultas del trabajo en curso" }) };
     if (error !== undefined) return fallo(error, costo);
     const salida = { ...datos, costo };
     return { content: [{ type: "text", text: JSON.stringify(salida) }], structuredContent: salida };
@@ -1053,7 +1100,8 @@ export function crearServidorMcp(op: { mp: MercadoPublico; abrirStore?: () => Pr
         if (!h) throw new ErrorRpc(-32602, `Herramienta desconocida: ${String(params.name)}`);
         const args = params.arguments ?? {};
         if (typeof args !== "object" || args === null || Array.isArray(args)) throw new ErrorRpc(-32602, "`arguments` debe ser un objeto");
-        return h.annotations.openWorldHint && !h.sinCuota ? enCola(() => ejecutar(h, args as Args)) : ejecutar(h, args as Args);
+        const abierta = h.annotations.openWorldHint && !(typeof h.sinCuota === "function" ? h.sinCuota(args as Args) : h.sinCuota);
+        return ejecutar(h, args as Args, abierta);
       }
       default:
         throw new ErrorRpc(-32601, `Método no soportado: ${method}`);
@@ -1062,6 +1110,7 @@ export function crearServidorMcp(op: { mp: MercadoPublico; abrirStore?: () => Pr
 
   return {
     async cerrar() {
+      cache.clear();
       if (enCurso(trabajo)) await detener(trabajo);
     },
     async manejar(msg) {

@@ -58,6 +58,11 @@ export function desdeHoraSantiago(texto: string): Date {
   return new Date(t ?? candidatos[0]!);
 }
 
+// En un listado hay miles de licitaciones y muchos cierres idénticos. Solo guarda fechas
+// válidas ya convertidas (strings inmutables), sin retener documentos ni sus campos libres.
+const normalizadas = new Map<string, string>();
+const MAX_FECHAS = 2048;
+
 /**
  * Normaliza cualquier fecha de la API a ISO con offset de Santiago; null si viene vacía o es de antes de 1990:
  * la API usa "1900-01-…" como relleno (y para duraciones, p. ej. FechaTiempoEvaluacion "1900-01-11T00:00:00").
@@ -65,7 +70,14 @@ export function desdeHoraSantiago(texto: string): Date {
 export function normalizarFecha(texto: string | null | undefined): string | null {
   if (!texto) return null;
   if (/^\d{4}/.test(texto) && Number(texto.slice(0, 4)) < 1990) return null;
-  return isoSantiago(desdeHoraSantiago(texto));
+  const conocida = normalizadas.get(texto);
+  if (conocida) return conocida;
+  const iso = isoSantiago(desdeHoraSantiago(texto));
+  if (texto.length <= 40) {
+    if (normalizadas.size >= MAX_FECHAS) normalizadas.clear();
+    normalizadas.set(texto, iso);
+  }
+  return iso;
 }
 
 /** "AAAA-MM-DD" → "ddmmaaaa", el formato que pide la API v1. */

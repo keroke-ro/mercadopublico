@@ -1,8 +1,8 @@
-import { exigirCodigo, exigirUno, MercadoPublicoError } from "../errores.js";
+import { exigirCodigo, exigirDia, exigirRut, exigirUno, MercadoPublicoError } from "../errores.js";
 import { desdeHoraSantiago, isoSantiago } from "../fecha.js";
-import type { Cancelable, Transporte } from "../http.js";
+import { cancelable, type Cancelable, type Transporte } from "../http.js";
 import type { CompraAgil, Enriquecer } from "../modelo.js";
-import { num } from "../util.js";
+import { entero } from "../util.js";
 import { parseCompraAgil, type EstadoCompraAgil } from "./parse.js";
 
 export interface FiltrosCompraAgil {
@@ -44,11 +44,13 @@ const fallo = (m: string) => new MercadoPublicoError("parametros", m);
 // Record y no lista: si EstadoCompraAgil gana un valor, TypeScript obliga a agregarlo aquí.
 // La API real acepta todos menos `oc_emitida` (400 "Valores permitidos: …", visto el 2026-10-14).
 const ESTADOS = Object.keys({ publicada: 1, cerrada: 1, desierta: 1, cancelada: 1, proveedor_seleccionado: 1 } satisfies Record<Exclude<EstadoCompraAgil, "oc_emitida">, 1>);
-const rut = (x: string | null) => x?.replace(/[.\s]/g, "").toUpperCase();
+const rut = (x: string | null) => x?.replace(/[.\s-]/g, "").toUpperCase();
 
 function iso(x: Date | string | undefined, campo: string): string | undefined {
   if (x === undefined) return undefined;
   try {
+    if (typeof x === "string") exigirDia(x.slice(0, 10), campo);
+    else if (!(x instanceof Date)) throw fallo(campo);
     // La API lee el filtro como hora de pared de Santiago aunque lleve Z (igual que las fechas que devuelve).
     return `${isoSantiago(typeof x === "string" ? desdeHoraSantiago(x) : x).slice(0, 19)}Z`; // RangeError si es inválida
   } catch {
@@ -58,28 +60,36 @@ function iso(x: Date | string | undefined, campo: string): string | undefined {
 
 /** Valida en local las combinaciones que la API rechaza, para no gastar una consulta en un 400. */
 function params(f: FiltrosCompraAgil, numero: number) {
-  if (f.id && f.q) throw fallo("`id` y `q` son excluyentes");
+  if (!Number.isSafeInteger(numero) || numero < 1) throw fallo("El número de página debe ser un entero desde 1");
+  const id = f.id === undefined ? undefined : exigirCodigo(f.id, "`id`");
+  const q = typeof f.q === "string" ? f.q.trim() : undefined;
+  if (f.q !== undefined && !q) throw fallo("`q` debe contener texto");
+  if (id && q) throw fallo("`id` y `q` son excluyentes");
+  if (f.ttlCambioMs !== undefined && (!Number.isSafeInteger(f.ttlCambioMs) || f.ttlCambioMs <= 0))
+    throw fallo("`ttlCambioMs` debe ser un entero positivo");
   if (f.ttlCambioMs !== undefined && (f.cambioDesde !== undefined || f.cambioHasta !== undefined))
     throw fallo("`ttlCambioMs` y `cambioDesde`/`cambioHasta` son excluyentes");
   const tamano = f.tamanoPagina ?? 50;
   if (!Number.isInteger(tamano) || tamano < 10 || tamano > 50) throw fallo("`tamanoPagina` va de 10 a 50");
-  if (f.region?.some((r) => !Number.isInteger(r) || r < 1 || r > 16)) throw fallo("`region` va de 1 a 16");
+  if (f.region !== undefined && (!Array.isArray(f.region) || f.region.some((r) => !Number.isInteger(r) || r < 1 || r > 16))) throw fallo("`region` va de 1 a 16");
+  if (f.estado !== undefined && !Array.isArray(f.estado)) throw fallo("`estado` debe ser una lista");
   for (const e of f.estado ?? []) exigirUno(e, ESTADOS, "estado");
-  if (f.id !== undefined) exigirCodigo(f.id, "`id`");
+  if (f.ordenarPor !== undefined) exigirUno(f.ordenarPor, ["FechaUltimaModificacion", "FechaPublicacion"], "ordenarPor");
+  const publicado_desde = iso(f.publicadoDesde, "publicadoDesde");
+  const publicado_hasta = iso(f.publicadoHasta, "publicadoHasta");
+  const cambio_desde = iso(f.cambioDesde, "cambioDesde");
+  const cambio_hasta = iso(f.cambioHasta, "cambioHasta");
+  if (publicado_desde && publicado_hasta && publicado_desde > publicado_hasta) throw fallo("`publicadoDesde` es posterior a `publicadoHasta`");
+  if (cambio_desde && cambio_hasta && cambio_desde > cambio_hasta) throw fallo("`cambioDesde` es posterior a `cambioHasta`");
   // Sin ninguno de estos la API responde 500 ERROR_INTERNO (visto el 2026-10-14). `rutOrganismo` no cuenta: es local.
-  const filtros = [f.estado?.length, f.region?.length, f.publicadoDesde, f.publicadoHasta, f.cambioDesde, f.cambioHasta, f.ttlCambioMs, f.q, f.id];
-  if (!filtros.some((x) => x !== undefined && x !== 0 && x !== ""))
+  if (!(f.estado?.length || f.region?.length || publicado_desde || publicado_hasta || cambio_desde || cambio_hasta || f.ttlCambioMs || q || id))
     throw fallo("la API exige al menos un filtro: estado, region, publicadoDesde/Hasta, cambioDesde/Hasta, ttlCambioMs, q o id");
   return {
     estado: f.estado,
     region: f.region,
-    publicado_desde: iso(f.publicadoDesde, "publicadoDesde"),
-    publicado_hasta: iso(f.publicadoHasta, "publicadoHasta"),
-    cambio_desde: iso(f.cambioDesde, "cambioDesde"),
-    cambio_hasta: iso(f.cambioHasta, "cambioHasta"),
+    publicado_desde, publicado_hasta, cambio_desde, cambio_hasta,
     ttl_cambio_ms: f.ttlCambioMs,
-    q: f.q,
-    id: f.id,
+    q, id,
     ordenar_por: f.ordenarPor,
     tamano_pagina: tamano,
     numero_pagina: numero,
@@ -94,17 +104,25 @@ export class CompraAgilApi {
 
   /** Una página. Cuesta 1 consulta. */
   async pagina(filtros: FiltrosCompraAgil, numero: number, { signal }: Cancelable = {}): Promise<PaginaCompraAgil> {
+    const buscado = filtros.rutOrganismo === undefined ? undefined : rut(exigirRut(filtros.rutOrganismo));
     const p = (await this.t.v2("compra-agil", params(filtros, numero), { signal })) as { items?: unknown; paginacion?: Record<string, unknown> } | null;
-    const pag = p?.paginacion ?? {};
-    let items = (Array.isArray(p?.items) ? p.items : []).map((x) => parseCompraAgil(x, { detalle: false, avisar: this.t.avisar }));
-    const buscado = rut(filtros.rutOrganismo ?? null);
+    const pag = p?.paginacion;
+    const pagina = entero(pag?.numero_pagina);
+    const totalPaginas = entero(pag?.total_paginas);
+    const totalResultados = entero(pag?.total_resultados);
+    if (
+      !Array.isArray(p?.items) || pagina !== numero || totalPaginas === null || totalResultados === null ||
+      totalPaginas > Math.max(1, totalResultados) || p.items.length > totalResultados ||
+      (totalPaginas === 0 && totalResultados > 0) ||
+      (pagina <= totalPaginas && totalResultados > 0 && !p.items.length) ||
+      (pagina > totalPaginas && p.items.length > 0)
+    ) {
+      throw new MercadoPublicoError("respuesta_invalida", `La API no devolvió una página válida de Compra Ágil (página ${numero})`);
+    }
+    const opciones = { detalle: false, avisar: this.t.alEvento ? this.t.avisar : undefined };
+    let items = p.items.map((x) => parseCompraAgil(x, opciones));
     if (buscado) items = items.filter((ca) => rut(ca.comprador?.rutUnidad ?? null) === buscado);
-    return {
-      items,
-      pagina: num(pag.numero_pagina) ?? numero,
-      totalPaginas: num(pag.total_paginas) ?? 0,
-      totalResultados: num(pag.total_resultados) ?? 0,
-    };
+    return { items, pagina, totalPaginas, totalResultados };
   }
 
   /** Recorre todas las páginas; cuesta `totalPaginas` consultas. */
@@ -123,7 +141,8 @@ export class CompraAgilApi {
       throw e;
     });
     if (p === null) return null;
-    if (!p || typeof p !== "object") throw new MercadoPublicoError("respuesta_invalida", `La API no devolvió el detalle de ${codigo}`);
-    return this.enriquecer(parseCompraAgil(p, { detalle: true, avisar: this.t.avisar }));
+    if (!p || typeof p !== "object" || Array.isArray(p)) throw new MercadoPublicoError("respuesta_invalida", `La API no devolvió el detalle de ${codigo}`);
+    const proceso = parseCompraAgil(p, { detalle: true, avisar: this.t.alEvento ? this.t.avisar : undefined });
+    return cancelable(this.enriquecer(proceso), signal);
   }
 }

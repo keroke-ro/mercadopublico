@@ -1,7 +1,41 @@
 // Casos que dejó vivos Stryker en src/fecha.ts y src/util.ts (ver stryker.config.json).
-import { describe, expect, it } from "vitest";
-import { desdeHoraSantiago, isoSantiago } from "../../src/fecha.js";
+import { describe, expect, it, vi } from "vitest";
+import { desdeHoraSantiago, isoSantiago, normalizarFecha } from "../../src/fecha.js";
 import { avisador, entero, monto, num, revisar, str, type Avisar, type Esquema } from "../../src/util.js";
+
+describe("normalizarFecha", () => {
+  it("reutiliza cierres repetidos y mantiene acotada la memoria de fechas", () => {
+    const partes = vi.spyOn(Intl.DateTimeFormat.prototype, "formatToParts");
+    try {
+      const cierre = "2030-06-02T17:30:00Z";
+      const iso = normalizarFecha(cierre);
+      partes.mockClear();
+      expect(normalizarFecha(cierre)).toBe(iso);
+      expect(partes).not.toHaveBeenCalled();
+      for (let i = 0; i < 2048; i++) normalizarFecha(new Date(Date.UTC(2030, 10, 1, 0, i)).toISOString());
+      partes.mockClear();
+      expect(normalizarFecha(cierre)).toBe(iso);
+      expect(partes).toHaveBeenCalledOnce();
+    } finally {
+      partes.mockRestore();
+    }
+  });
+
+  it("convierte fracciones de segundo largas pero no retiene claves de más de 40 caracteres", () => {
+    const partes = vi.spyOn(Intl.DateTimeFormat.prototype, "formatToParts");
+    try {
+      for (const n of [40, 41]) {
+        const valor = "2031-01-01T03:00:00.".padEnd(n - 1, "1") + "Z";
+        const iso = normalizarFecha(valor);
+        partes.mockClear();
+        expect(normalizarFecha(valor)).toBe(iso);
+        expect(partes).toHaveBeenCalledTimes(n === 40 ? 0 : 1);
+      }
+    } finally {
+      partes.mockRestore();
+    }
+  });
+});
 
 describe("desdeHoraSantiago", () => {
   it("acepta la forma de la API: sin segundos y con offset sin dos puntos", () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CompraAgil, Cotizacion, Monto, OrdenCompra, Proceso, Proveedor } from "../src/modelo.js";
-import { AJUSTES, calibrar, competidores, decidir, precioSugerido, priorizar, proximasCompras, rangoDePrecio, type Oportunidad, type Perfil } from "../src/radar/index.js";
+import { AJUSTES, calibrar, competidores, decidir, precioSugerido, priorizar, proximasCompras, rangoDePrecio, resumenRadar, type Oportunidad, type Perfil } from "../src/radar/index.js";
 
 const AHORA = new Date("2026-10-13T12:00:00-03:00");
 const enDias = (d: number) => new Date(AHORA.getTime() + d * 86_400_000).toISOString();
@@ -372,5 +372,25 @@ describe("proximasCompras", () => {
     expect(proximasCompras(cada30.slice(0, 2), { ahora: new Date("2026-07-02") })).toEqual([]);
     expect(proximasCompras(cada30, { ahora: new Date("2026-09-15"), rubros: ["44"] })).toEqual([]);
     expect(proximasCompras(cada30.slice(0, 2), { ahora: new Date("2026-07-02"), comprasMinimas: 2 })).toHaveLength(1);
+  });
+});
+
+describe("resumenRadar", () => {
+  it("indexa precios de Compra Ágil una vez y entrega copias independientes por decisión", () => {
+    const COD = 44121701;
+    const historicas: CompraAgil[] = Array.from({ length: 10 }, (_, i) => ({
+      ...(proceso({ codigo: `CA-H-${i}`, estado: "oc_emitida", productos: [COD] }) as Omit<CompraAgil, "tipo" | "ordenCompra" | "cotizaciones">),
+      tipo: "compra_agil",
+      ordenCompra: null,
+      items: [{ codigoProducto: COD, nombre: null, descripcion: null, cantidad: 1, unidad: "caja", precioUnitario: null, total: null, proveedor: null }],
+      cotizaciones: [{ proveedor: prov("76.000.000-0", "A"), monto: enPesos(1000 + i * 100), seleccionada: true, productos: [{ codigoProducto: COD, nombre: null, cantidad: 1, precioUnitario: enPesos(1000 + i * 100) }] }],
+    }));
+    const abiertas = [proceso({ codigo: "L-1", productos: [COD] }), proceso({ codigo: "L-2", productos: [COD] })];
+    const r = resumenRadar([...historicas, ...abiertas], { pesos: { rubro: 1 }, rubros: ["4412"], costos: { [COD]: 800 } }, { ahora: AHORA });
+    expect(r.decisiones).toHaveLength(2);
+    expect(r.decisiones[0]!.precio).toEqual(r.decisiones[1]!.precio);
+    expect(r.decisiones[0]!.precio).not.toBe(r.decisiones[1]!.precio);
+    r.decisiones[0]!.precio!.texto = "editado";
+    expect(r.decisiones[1]!.precio!.texto).not.toBe("editado");
   });
 });

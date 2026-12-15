@@ -5,7 +5,7 @@ import { Readable } from "node:stream";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import { servirStdio } from "../src/cli.js";
-import { MercadoPublico, storeArchivo, storeMemoria, type CompraAgil, type Proceso, type Store } from "../src/index.js";
+import { MercadoPublico, parseCompraAgil, storeArchivo, storeMemoria, type CompraAgil, type Proceso, type Store } from "../src/index.js";
 import { diaSantiago, sumarDias } from "../src/fecha.js";
 import { crearServidorMcp } from "../src/mcp.js";
 import { urlOcds } from "../src/ocds.js";
@@ -23,7 +23,10 @@ function api({ sinLicitacion = [] as string[], gate }: { sinLicitacion?: string[
     urls.push(url.pathname + url.search);
     const codigo = url.searchParams.get("codigo");
     if (gate && (codigo || /compra-agil\/./.test(url.pathname)) && ++detalles > 1) await gate; // desde el segundo detalle esperan: el trabajo queda a medias
-    if (url.hostname === "api2.mercadopublico.cl") return new Response(fixture(url.pathname.endsWith("compra-agil") ? "v2/listado-p1" : "v2/detalle"));
+    if (url.hostname === "api2.mercadopublico.cl") {
+      const pagina = url.searchParams.get("numero_pagina");
+      return new Response(fixture(url.pathname.endsWith("compra-agil") ? `v2/listado-p${pagina}` : "v2/detalle"));
+    }
     if (url.pathname.endsWith("/licitaciones.json")) return new Response(codigo ? (sinLicitacion.includes(codigo) ? VACIO : fixture("v1/licitacion-detalle")) : fixture("v1/licitaciones-listado"));
     if (url.pathname.endsWith("/ordenesdecompra.json")) return new Response(fixture(codigo ? "v1/oc-detalle" : "v1/ordenes-listado"));
     if (url.pathname.endsWith("BuscarProveedor") || url.pathname.endsWith("BuscarComprador")) return new Response(fixture("v1/empresas-proveedor"));
@@ -138,6 +141,135 @@ describe("prompts", () => {
 });
 
 describe("search", () => {
+  it("el plazo común conserva los resultados disponibles y permite reintentar la fuente lenta", async () => {
+    let lento = true;
+    const mp = new MercadoPublico({
+      ticket: "T", intervaloMs: 0, conversor: false,
+      fetch: async (u) => {
+        if (String(u).includes("licitaciones.json")) return new Response(fixture("v1/licitaciones-listado"));
+        return lento ? new Promise(() => {}) : new Response(fixture("v2/listado-p1"));
+      },
+    });
+    const s = crearServidorMcp({ mp });
+    const buscar = async (args: object) => (await s.manejar({
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search", arguments: { query: "aseo", esperaApiMs: 30, ...args } },
+    }) as any).result;
+    const parcial = datos(await buscar({}));
+    expect(parcial.results).toMatchObject([{ fuente: "api_v1" }]);
+    expect(parcial.notas).toEqual([expect.stringMatching(/Compra Ágil.*30 ms/)]);
+    expect(parcial.costo.consultas).toBe(2);
+    const agotado = await buscar({ tipo: "compra_agil" });
+    expect(agotado.isError).toBe(true);
+    expect(agotado.content[0].text).toContain("30 ms");
+    lento = false;
+    const completo = datos(await buscar({ esperaApiMs: 1000 }));
+    expect(completo.notas.join()).not.toContain("plazo");
+    expect(completo.costo.consultas).toBe(1);
+    expect(completo.results.some((r: any) => r.fuente === "api_v2")).toBe(true);
+  });
+
+  it("soloLocal busca en el store aun con la red ocupada y agotado el tope, sin gastar cuota", async () => {
+    const store = storeMemoria();
+    const compra = (codigo: string, dia?: string) => parseCompraAgil({
+      codigo, nombre: "Papel", institucion: { region: 13 }, estado: { codigo: "publicada" },
+      fechas: { fecha_publicacion: dia && `2026-04-${dia}T12:00:00Z` },
+    }, { detalle: false });
+    await store.guardar([compra("ayer", "01"), compra("hoy", "02"), compra("mañana", "03"), compra("sin-fecha")]);
+    let soltar!: () => void;
+    const espera = new Promise<void>((r) => { soltar = r; });
+    const mp = new MercadoPublico({ ticket: "T", fetch: async () => { await espera; return new Response(VACIO); } });
+    const s = crearServidorMcp({ mp, abrirStore: async () => store, tope: 1 });
+    const buscar = async (args: object) => (await s.manejar({
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search", arguments: { query: "papel", ...args } },
+    }) as any).result;
+    const enRed = buscar({ tipo: "licitacion" });
+    try {
+      await vi.waitFor(() => expect(mp.cuota.usadas).toBe(1));
+      const r = datos(await buscar({ soloLocal: true, desde: "2026-04-02", hasta: "2026-04-02", region: [13], estado: "publicada" }));
+      expect(r.results).toMatchObject([{ id: "hoy", fuente: "store" }]);
+      expect(r.costo).toMatchObject({ consultas: 0, topeAgente: { usadas: 1 } });
+      expect(r.notas).toEqual([]);
+    } finally {
+      soltar();
+      await enRed;
+    }
+  });
+
+  it("aplica ambos días a Compra Ágil, avisa que v1 carece del dato y separa rangos en caché", async () => {
+    const { llamar, urls } = servidor();
+    const args = { query: "papel", desde: "2026-04-01", hasta: "2026-04-02" };
+    const d = datos(await llamar("search", args));
+    expect(d.notas.join()).toMatch(/v1.*fecha de publicación/);
+    expect(d.costo.consultas).toBe(1);
+    const filtros = new URL(urls[0]!, "https://api2.mercadopublico.cl").searchParams;
+    expect(filtros.get("publicado_desde")).toBe("2026-04-01T00:00:00Z");
+    expect(filtros.get("publicado_hasta")).toBe("2026-04-02T23:59:59Z");
+    expect(datos(await llamar("search", args)).costo.consultas).toBe(0);
+    expect(datos(await llamar("search", { ...args, hasta: "2026-04-03" })).costo.consultas).toBe(1);
+  });
+
+  it("rechaza rangos y opciones locales inválidos antes de consultar", async () => {
+    const { llamar, urls } = servidor();
+    for (const args of [{ hasta: "2026-02-30" }, { desde: "2026-02-03", hasta: "2026-02-02" }, { soloLocal: true }, { soloLocal: "true" }, { esperaApiMs: 0 }, { esperaApiMs: 2 ** 31 }]) {
+      expect((await llamar("search", { query: "papel", ...args })).isError).toBe(true);
+    }
+    expect(urls).toHaveLength(0);
+  });
+
+  it("reutiliza la misma página de Compra Ágil durante un minuto y mantiene las notas y el costo", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-10-15T12:00:00Z") });
+    try {
+      const { llamar, urls } = servidor();
+      const args = { query: "papel", region: [13, 5] };
+      const inicial = datos(await llamar("search", args));
+      expect(inicial.costo.consultas).toBe(1);
+      inicial.results[0].title = "cambio local";
+      vi.setSystemTime(Date.now() + 59_999);
+      const segunda = datos(await llamar("search", { ...args, query: " papel ", estado: "publicada", region: [5, 13, 5] }));
+      expect(segunda.costo.consultas).toBe(0);
+      expect(segunda.results[0].title).not.toBe("cambio local");
+      expect(segunda.notas).toEqual(inicial.notas);
+      vi.setSystemTime(Date.now() + 1);
+      expect(datos(await llamar("search", args)).costo.consultas).toBe(1);
+      for (const cambio of [{ query: "tinta" }, { region: [13] }, { estado: "cerrada" }, { max: 40 }]) {
+        expect(datos(await llamar("search", { ...args, ...cambio })).costo.consultas).toBe(1);
+      }
+      expect(urls).toHaveLength(6);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("no guarda un fallo de Compra Ágil, ni congela la búsqueda del store con la página en caché", async () => {
+    const store = storeMemoria();
+    let n = 0;
+    const mp = new MercadoPublico({
+      ticket: "T", intervaloMs: 0, reintentos: 0, conversor: false,
+      fetch: async () => ++n === 1 ? new Response("", { status: 503 }) : new Response(fixture("v2/listado-p1")),
+    });
+    const s = crearServidorMcp({ mp, abrirStore: async () => store });
+    const buscar = async () => datos((await s.manejar({
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search", arguments: { query: "papel", tipo: "compra_agil" } },
+    }) as any).result);
+    expect((await buscar()).notas.join()).toContain("503");
+    expect((await buscar()).costo.consultas).toBe(1);
+    await store.guardar([parseCompraAgil({ codigo: "local", nombre: "Papel" }, { detalle: false })]);
+    const resultado = await buscar();
+    expect(resultado.costo.consultas).toBe(0);
+    expect(resultado.results.map((f: any) => f.id)).toContain("local");
+    expect(n).toBe(2);
+  });
+
+  it("limita las entradas por servidor y conserva la que se acaba de usar", async () => {
+    const { llamar } = servidor();
+    const buscar = async (i: number) => datos(await llamar("search", { query: `papel ${i}`, tipo: "compra_agil" })).costo.consultas;
+    for (let i = 0; i < 128; i++) await buscar(i);
+    expect(await buscar(0)).toBe(0);
+    expect(await buscar(128)).toBe(1);
+    expect(await buscar(0)).toBe(0);
+    expect(await buscar(1)).toBe(1);
+  });
+
   it("cruza licitaciones activas y Compra Ágil sin importar tildes, ordenado por cierre", async () => {
     // Reloj antes de todos los cierres del fixture: todo está abierto y va por cierre más próximo.
     vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-03-01T00:00:00Z") });
@@ -216,6 +348,16 @@ describe("search", () => {
 });
 
 describe("fetch", () => {
+  it("las modificaciones del consumidor no se propagan a la caché del detalle", async () => {
+    const { llamar, urls } = servidor();
+    const args = { id: "1509-5-LE26" };
+    const primero = datos(await llamar("fetch", args));
+    primero.metadata.nombre = "modificado";
+    const segundo = datos(await llamar("fetch", args));
+    expect(segundo.metadata.nombre).not.toBe("modificado");
+    expect(urls).toHaveLength(1);
+  });
+
   it("detecta la familia, resume en español y no trae raw ni datos personales", async () => {
     const { llamar, urls } = servidor();
     const r = await llamar("fetch", { id: "1509-5-LE26" });
@@ -290,6 +432,7 @@ describe("listar, organismos, proveedor", () => {
     expect(d).toMatchObject({ total: 2, mostrados: 1, truncado: true, resultados: [{ codigo: "1509-5-L114", nombre: "Adquisición de insumos", url: expect.stringContaining("idlicitacion=") }] });
     expect(urls[0]).toContain("estado=activas");
     expect(datos(await llamar("listar", { tipo: "licitaciones" })).costo.consultas).toBe(0); // misma caché que search
+    expect(datos(await llamar("listar", { tipo: "licitaciones", estado: "activas" })).costo.consultas).toBe(0);
     const oc = datos(await llamar("listar", { tipo: "ordenes", dia: "2026-06-12" }));
     expect(oc.resultados.map((x: any) => x.codigo)).toEqual(["2097-241-SE26", "1000-3-CM26"]);
     expect(urls.at(-1)).toContain("fecha=12062026");
@@ -317,6 +460,33 @@ describe("listar, organismos, proveedor", () => {
 });
 
 describe("tope del agente", () => {
+  it("lo que ya está en caché no espera detrás de una consulta lenta ni gasta; lo que falta sí hace cola y respeta el tope", async () => {
+    let soltar!: () => void;
+    const espera = new Promise<void>((r) => { soltar = r; });
+    const { f } = api();
+    let lento = false;
+    const mp = new MercadoPublico({ ticket: "T", conversor: false, intervaloMs: 0, fetch: (async (u: string) => { if (lento) await espera; return f(u); }) as typeof fetch });
+    const s = crearServidorMcp({ mp, tope: 4 });
+    const llamar = async (name: string, args: object) => (await s.manejar({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) as any).result;
+    expect(datos(await llamar("search", { query: "papel" })).costo.consultas).toBe(2); // activas + Compra Ágil, ya en caché
+    lento = true;
+    const detalle = llamar("fetch", { id: "1509-5-LE26" });
+    await vi.waitFor(() => expect(mp.cuota.usadas).toBe(3));
+    const enCache = datos(await llamar("search", { query: "papel" })); // la API sigue ocupada con el detalle
+    expect(enCache.costo.consultas).toBe(0);
+    expect(enCache.results.length).toBeGreaterThan(0);
+    const segundo = llamar("fetch", { id: "2097-241-SE26" });
+    const otra = llamar("search", { query: "resmas" }); // Compra Ágil no está en caché: espera su turno
+    soltar();
+    expect(datos(await detalle).costo.consultas).toBe(1);
+    expect(datos(await segundo).costo.consultas).toBe(1);
+    // Al tomar el turno ya se llegó al tope: no consulta, y sin Compra Ágil solo quedan las activas en caché.
+    const r = datos(await otra);
+    expect(r.notas.join()).toMatch(/tope diario/);
+    expect(r.costo).toMatchObject({ consultas: 0, topeAgente: { usadas: 4 } });
+    expect(mp.cuota.usadas).toBe(4);
+  });
+
   it("corta las herramientas que consultan la API al llegar al tope, pero cuota sigue respondiendo", async () => {
     const { llamar, urls } = servidor({ tope: 2 });
     expect(datos(await llamar("fetch", { id: "1509-5-LE26" })).costo.topeAgente).toEqual({ limite: 2, usadas: 1 });
@@ -1060,6 +1230,18 @@ describe("robustez del servidor", () => {
       expect(uso.content[0].text).toContain("(costo: 0 consultas)");
     });
 
+    it("un 429 de cuota deja el saldo en cero pero solo cobra el intento al agente", async () => {
+      const mp = new MercadoPublico({ ticket: "T", fetch: async () => new Response("", { status: 429 }) });
+      const s = crearServidorMcp({ mp });
+      const buscar = async () => (await s.manejar({
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "search", arguments: { query: "papel", tipo: "compra_agil" } },
+      }) as any).result;
+      const r = await buscar();
+      expect(r.isError).toBe(true);
+      expect(datos(r).costo).toMatchObject({ consultas: 1, restanteHoy: 0, topeAgente: { usadas: 1 } });
+      expect(datos(await buscar()).costo).toMatchObject({ consultas: 0, restanteHoy: 0, topeAgente: { usadas: 1 } });
+    });
+
     it("al cruzar la medianoche de Santiago el costo de la llamada no se pierde (usadas vuelve a 0)", async () => {
       vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-10-14T23:59:59-03:00") });
       try {
@@ -1072,7 +1254,7 @@ describe("robustez del servidor", () => {
         const mp = new MercadoPublico({ ticket: "T", fetch: cruza, conversor: false, intervaloMs: 0, cuota: { dia: "2026-10-14", usadas: 500 } });
         const s = crearServidorMcp({ mp });
         const r = ((await s.manejar({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "fetch", arguments: { id: "1509-5-L114" } } })) as any).result;
-        expect(r.structuredContent.costo.consultas).toBeGreaterThan(0); // antes: max(0, 1 - 500) = 0
+        expect(r.structuredContent.costo).toMatchObject({ consultas: 2, topeAgente: { usadas: 1 }, restanteHoy: 9999 });
       } finally {
         vi.useRealTimers();
       }

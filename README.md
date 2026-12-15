@@ -59,10 +59,11 @@ console.log(mp.cuota.toJSON()); // { dia, usadas, limite: 10000, restante, reini
 
 ## Cuota
 
-El ticket da 10.000 consultas por día calendario. Si mandas dos a la vez, la API responde 10500; si se te acaban, 429. El SDK:
+El ticket permite 10.000 consultas por día. **Reutiliza el mismo cliente** para que las llamadas compartan cuota, ritmo y solicitudes pendientes.
 
-- **Pone todas las consultas en una cola serial.** Nunca hay dos en vuelo, aunque llames en paralelo.
-- **Reintenta solo lo que tiene arreglo:** 10500, 5xx y cortes de red, con backoff exponencial y jitter (4 reintentos, base 1 s). Nunca reintenta un ticket inválido, un 404, parámetros malos ni un 429.
+- **Agrupa los GET idénticos** que estén en cola o en curso. Cada lector recibe su propia copia y puede cancelar por separado. Una vez resuelto el pedido, una nueva llamada del SDK vuelve a consultar.
+- **Envía una solicitud a la vez.** Mientras v1 espera su pausa puede salir una consulta de Compra Ágil, y viceversa. Cada API conserva su ritmo.
+- **Respeta `Retry-After`** y distingue el 429 transitorio de v1 (por ejemplo, el código 10500) de una cuota diaria agotada. Si el servidor corta una búsqueda de texto de Compra Ágil con un 504 o se agota el tiempo de ese intento, el SDK devuelve el error de inmediato. [Cómo funcionan los reintentos](docs/resiliencia.md).
 - **Lleva la cuenta en `mp.cuota`** (`usadas`, `restante`, `limite`, `reinicia`). Cada intento cuenta, también los reintentos. La API no informa cuánto queda, así que es la cuenta de este proceso: si quieres que sobreviva entre ejecuciones, guarda `mp.cuota.toJSON()` y pásalo como `cuota` al crear el cliente. La CLI ya lo hace.
 - **Falla antes de gastar** con `cuota_insuficiente` si una operación no cabe en lo que queda del día.
 - **Planifica los sync.** `mp.sync.planificar()` dice cuántas consultas va a costar y si alcanzan hoy, antes de pedir un solo detalle:
@@ -83,7 +84,10 @@ La API falla seguido: rechaza con 10500 incluso consultas seriales (3 de cada 11
 ```ts
 const mp = new MercadoPublico({
   ticket: process.env.MP_TICKET!,
-  alEvento: (e) => console.error(JSON.stringify(e)), // consultas, reintentos, circuito, cuota, avisos de cambios en la API
+  alEvento(e) {
+    if (e.tipo === "consulta") console.log(e.fuente, "espera", e.esperaMs, "ms, petición", e.ms, "ms");
+    if (e.tipo === "compartida") console.log(e.fuente, "se reutilizó una petición en curso");
+  },
 });
 mp.salud(); // { v1: { estado: "cerrado", fallas: 0, intervaloMs: 1000 }, v2: { … }, … }
 ```
@@ -232,7 +236,9 @@ La URL con la clave es una contraseña: no la compartas. Para un servidor perman
 
 </details>
 
-**Qué cuidar.** Cada respuesta dice cuántas consultas gastó, y el asistente tiene un tope de 1.000 al día (de las 10.000 del ticket) para que no se coma tu cuota; cámbialo con `MP_MCP_TOPE`. Los datos personales de funcionarios siempre van ocultos. Lo que tarda (bajar días completos con `sync` o el historial con `ocds_importar`) corre en segundo plano, y el asistente te va contando cómo avanza.
+**Para buscar más rápido**, usa `search` con `soloLocal: true` si ya tienes los datos sincronizados. Cuesta cero consultas y solo cubre lo guardado. En línea, `esperaApiMs: 5000` limita a cinco segundos la espera de las fuentes remotas. Revisa `notas` para saber si faltó alguna. El servidor reutiliza durante un minuto la primera página de Compra Ágil con los mismos filtros. [Filtros, costos y vigencias](docs/mcp.md).
+
+**Qué cuidar.** Cada respuesta dice cuántas consultas gastó. El asistente tiene un tope de 1.000 al día que puedes cambiar con `MP_MCP_TOPE`. Los datos personales de funcionarios siempre van ocultos. Las descargas con `sync` y `ocds_importar` corren en segundo plano.
 
 Todas las herramientas, los prompts y las variables de entorno en [docs/mcp.md](docs/mcp.md).
 

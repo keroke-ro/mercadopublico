@@ -64,6 +64,77 @@ describe("sync v1", () => {
   };
   const estados = { A: 5, C: 6, O1: 6 };
 
+  it("varios días de movimiento, fuentes repetidas y pendientes requieren un solo detalle por código", async () => {
+    const { mp, pedidos, detalles } = cliente(v1({
+      "CodigoExterno:01062026": { A: 5, B: 5 },
+      "CodigoExterno:02062026": { A: 6, B: 5 },
+    }, { A: 6, B: 5 }), 4);
+    const store = storeMemoria();
+    await store.fijarCursor("licitaciones:pendientes", '{"B":1}');
+    const plan = await mp.sync.planificar({
+      desde: "2026-06-01", hasta: "2026-06-02", fuentes: ["licitaciones", "licitaciones"], tasaRechazo: 0, store,
+    });
+    expect(plan).toMatchObject({ consultas: 4, gastadas: 2, listadas: 2, cabeHoy: true });
+    expect(plan.listados.map((l) => l.items.length)).toEqual([0, 2, 2]);
+    expect(await mp.sync.ejecutar(plan)).toMatchObject({ consultas: 4, nuevos: 2, actualizados: 0, errores: [] });
+    expect(pedidos).toHaveLength(4);
+    expect(detalles()).toBe(2);
+    expect(await store.cursor("licitaciones:pendientes")).toBe("{}");
+    expect(await store.cursor("licitaciones")).toBe("2026-06-02");
+    expect((await store.obtener("A"))?.estado).toBe("cerrada");
+  });
+
+  it("el gasto del plan y el avance de los detalles cruzan la medianoche sin reiniciarse", async () => {
+    const store = storeMemoria();
+    let ahora = new Date("2026-06-20T23:59:59-04:00");
+    const ruta = v1(dias, { ...estados, B: 8 });
+    const { mp } = cliente((u) => {
+      if (u.searchParams.get("fecha") === "01062026") ahora = new Date("2026-06-21T00:00:00-04:00");
+      if (u.searchParams.get("codigo") === "A") ahora = new Date("2026-06-22T00:00:00-04:00");
+      return ruta(u);
+    }, 10_000, { ahora: () => ahora });
+    mp.cuota.registrar(500);
+    const plan = await mp.sync.planificar({ desde: "2026-06-01", hasta: "2026-06-02", fuentes: ["licitaciones"], store });
+    expect(plan.gastadas).toBe(2);
+    const avances: number[] = [];
+    const r = await mp.sync.ejecutar(plan, { alAvanzar: (a) => avances.push(a.hechas) });
+    expect(r.consultas).toBe(5);
+    expect(avances.at(-1)).toBe(5);
+    expect(mp.cuota.intentosHoy).toBe(2);
+  });
+
+  it("sin detalle guarda los cambios de días distintos aun cuando el listado gastó la última consulta", async () => {
+    const { mp } = cliente(v1({ "CodigoExterno:01062026": { A: 5 }, "CodigoExterno:02062026": { A: 6 } }, {}), 2);
+    const store = storeMemoria();
+    const plan = await mp.sync.planificar({ desde: "2026-06-01", hasta: "2026-06-02", fuentes: ["licitaciones"], detalle: false, store });
+    expect(mp.cuota.restante).toBe(0);
+    const r = await mp.sync.ejecutar(plan);
+    expect(r.detenido).toBeUndefined();
+    expect(r).toMatchObject({ consultas: 2, nuevos: 1, actualizados: 1 });
+    expect((await store.obtener("A"))?.estado).toBe("cerrada");
+    expect(await store.cursor("licitaciones")).toBe("2026-06-02");
+  });
+
+  it("un pendiente repetido que sigue fallando solo consume un intento por vuelta", async () => {
+    const store = storeMemoria();
+    await store.fijarCursor("licitaciones:pendientes", '{"A":2}');
+    const { mp, detalles } = cliente((u) => u.searchParams.has("codigo") ? new Response("", { status: 503 }) : v1({ "CodigoExterno:01062026": { A: 5 } }, {})(u));
+    const plan = await mp.sync.planificar({ desde: "2026-06-01", hasta: "2026-06-01", fuentes: ["licitaciones"], store });
+    const r = await mp.sync.ejecutar(plan);
+    expect(r.errores).toHaveLength(1);
+    expect(detalles()).toBe(1);
+    expect(await store.cursor("licitaciones:pendientes")).toBe('{"A":3}');
+    expect(await store.cursor("licitaciones")).toBe("2026-06-01");
+  });
+
+  it.each([
+    ["2026-02-30", HOY], ["2026-06-01", "2026-13-01"], [HOY, "2026-06-10"],
+  ])("rechaza el rango %s a %s antes de gastar cuota", async (desde, hasta) => {
+    const { mp, pedidos } = cliente(v1(dias, estados));
+    await expect(mp.sync.planificar({ desde, hasta, store: storeMemoria() })).rejects.toMatchObject({ tipo: "parametros" });
+    expect(pedidos).toHaveLength(0);
+  });
+
   it("planifica exacto, omite los cerrados y ejecutar reutiliza los listados", async () => {
     const { mp, pedidos, detalles } = cliente(v1(dias, estados));
     const store = storeMemoria();
@@ -287,6 +358,24 @@ describe("sync v2 (Compra Ágil)", () => {
     if (cod) return { success: "OK", payload: item(cod, "publicada", "2026-06-11T12:00:00Z") };
     return u.searchParams.get("numero_pagina") === "1" ? pagina([R, P], 1) : pagina([Q], 2);
   };
+
+  it("un cursor que ya cubre el rango evita la primera página, conserva pendientes y nunca retrocede", async () => {
+    const { mp, pedidos, detalles } = cliente(ruta);
+    const store = storeMemoria();
+    const cursor = "2026-06-12T04:00:00Z"; // medianoche de Santiago
+    await store.fijarCursor("compra_agil", cursor);
+    await store.fijarCursor("compra_agil:pendientes", '{"R":1}');
+    const op = { desde: "2026-06-01", hasta: "2026-06-11", fuentes: ["compra_agil" as const], store };
+    const plan = await mp.sync.planificar(op);
+    expect(plan).toMatchObject({ listadas: 0, gastadas: 0, consultas: 1, cabeHoy: true });
+    expect(pedidos).toHaveLength(0);
+    expect(await mp.sync.ejecutar(plan)).toMatchObject({ nuevos: 1, consultas: 1 });
+    expect(detalles()).toBe(1);
+    expect(await store.cursor("compra_agil")).toBe(cursor);
+    expect(await mp.sync.planificar(op)).toMatchObject({ listadas: 0, gastadas: 0, consultas: 0 });
+    await mp.sync.planificar({ ...op, hasta: "2026-06-12" });
+    expect(pedidos.at(-1)!.searchParams.get("cambio_desde")).toBe("2026-06-12T00:00:00Z");
+  });
 
   async function storeConPyQ(): Promise<Store> {
     const store = storeMemoria();

@@ -1,6 +1,6 @@
-import { exigirCodigo, exigirDia, exigirUno } from "../errores.js";
+import { exigirCodigo, exigirDia, exigirListado, exigirUno } from "../errores.js";
 import { ddmmaaaa } from "../fecha.js";
-import type { Cancelable, Transporte } from "../http.js";
+import { cancelable, type Cancelable, type Transporte } from "../http.js";
 import type { Enriquecer, OrdenCompra } from "../modelo.js";
 import { ESTADO_FILTRO_OC, type EstadoFiltroOC } from "./codigos.js";
 import { parseOrdenCompra } from "./parse.js";
@@ -8,10 +8,10 @@ import { parseOrdenCompra } from "./parse.js";
 // [W] usa "ordenesdecompra.json"; el PDF de OC escribe "OrdenCompra.json". Se usa el de la web.
 const RUTA = "ordenesdecompra.json";
 
-type Respuesta = { Listado?: unknown };
+type Respuesta = { Listado?: unknown; Cantidad?: unknown };
 
 const fecha = (dia: string) => ddmmaaaa(exigirDia(dia));
-const estadoApi = (e: EstadoFiltroOC | undefined) => e && ESTADO_FILTRO_OC[exigirUno(e, Object.keys(ESTADO_FILTRO_OC), "estado")];
+const estadoApi = (e: EstadoFiltroOC) => ESTADO_FILTRO_OC[exigirUno(e, Object.keys(ESTADO_FILTRO_OC), "estado")];
 
 /**
  * Órdenes de compra de la API v1. Cada método gasta 1 consulta; con parámetros inválidos falla sin gastar ninguna.
@@ -26,17 +26,17 @@ export class OrdenesCompra {
   async porCodigo(codigo: string, { signal }: Cancelable = {}): Promise<OrdenCompra | null> {
     // Sin código la API devuelve el listado del día y se tomaría un proceso cualquiera como "detalle".
     const p = (await this.listar({ codigo: exigirCodigo(codigo) }, signal))[0];
-    return p ? this.enriquecer(p) : null;
+    return p ? cancelable(this.enriquecer(p), signal) : null;
   }
 
-  /** Enviadas el día `dia` ("AAAA-MM-DD"), opcionalmente filtradas por estado. */
+  /** Con movimientos el día `dia` ("AAAA-MM-DD"), opcionalmente filtradas por estado. */
   async delDia(dia: string, { estado, signal }: { estado?: EstadoFiltroOC } & Cancelable = {}): Promise<OrdenCompra[]> {
-    return this.listar({ fecha: fecha(dia), estado: estadoApi(estado) }, signal);
+    return this.listar({ fecha: fecha(dia), estado: estado === undefined ? undefined : estadoApi(estado) }, signal);
   }
 
   /** Sin `dia`, el día actual ("todos" = todos los estados de hoy). */
   async porEstado(estado: EstadoFiltroOC, { dia, signal }: { dia?: string } & Cancelable = {}): Promise<OrdenCompra[]> {
-    return this.listar({ estado: estadoApi(estado), fecha: dia && fecha(dia) }, signal);
+    return this.listar({ estado: estadoApi(estado), fecha: dia === undefined ? undefined : fecha(dia) }, signal);
   }
 
   async porOrganismo(codigoOrganismo: string, { dia, signal }: { dia: string } & Cancelable): Promise<OrdenCompra[]> {
@@ -49,6 +49,7 @@ export class OrdenesCompra {
 
   private async listar(params: Record<string, string | undefined>, signal?: AbortSignal): Promise<OrdenCompra[]> {
     const r = await this.t.v1<Respuesta | null>(RUTA, params, { signal });
-    return Array.isArray(r?.Listado) ? r.Listado.map((x) => parseOrdenCompra(x, { avisar: this.t.avisar })) : [];
+    const opciones = this.t.alEvento ? { avisar: this.t.avisar } : undefined;
+    return exigirListado(r?.Listado, r?.Cantidad).map((x) => parseOrdenCompra(x, opciones));
   }
 }
