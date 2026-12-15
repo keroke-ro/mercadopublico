@@ -28,6 +28,17 @@ async function correr(argv: string[], { env = { MP_TICKET: "T-SECRETO" } as Reco
 }
 
 describe("cli", () => {
+  it("compra-agil envía --hasta y respeta el día completo o la hora explícita", async () => {
+    const cuerpo = JSON.stringify({ success: "OK", payload: { items: [], paginacion: { numero_pagina: 1, total_paginas: 0, total_resultados: 0 } } });
+    for (const hasta of ["2026-10-01", "2026-10-01T12:00:00"]) {
+      const r = await correr(["compra-agil", "--hasta", hasta], { cuerpo });
+      expect(r.codigo).toBe(0);
+      const params = new URL(r.urls[0]!).searchParams;
+      expect(params.has("publicado_desde")).toBe(false);
+      expect(params.get("publicado_hasta")).toBe(hasta.length === 10 ? "2026-10-01T23:59:59Z" : `${hasta}Z`);
+    }
+  });
+
   it("oculta datos personales por defecto y los muestra con --incluir-personales", async () => {
     const oculto = await correr(["licitacion", "1509-5-LE26"]);
     expect(oculto.codigo).toBe(0);
