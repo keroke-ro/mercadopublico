@@ -1,4 +1,4 @@
-import { exigirRut } from "../errores.js";
+import { exigirListado, exigirRut } from "../errores.js";
 import type { Cancelable, Transporte } from "../http.js";
 import { str } from "../util.js";
 
@@ -11,7 +11,7 @@ export interface Empresa {
   nombre: string;
 }
 
-type Respuesta = { listaEmpresas?: unknown; Listado?: unknown };
+type Respuesta = { listaEmpresas?: unknown; Listado?: unknown; Cantidad?: unknown };
 
 /** "70017820K", "70.017.820-k" → "70.017.820-k", el formato que exige BuscarProveedor. */
 export function formatearRut(rut: string): string {
@@ -35,9 +35,8 @@ export class Empresas {
 
   private async listar(ruta: string, params: Record<string, string>, signal?: AbortSignal): Promise<Empresa[]> {
     const r = await this.t.v1<Respuesta | null>(`${RUTA}/${ruta}`, params, { signal });
-    // La lista se llama "listaEmpresas" según terceros; se acepta "Listado" por si acaso.
-    const l = r?.listaEmpresas ?? r?.Listado;
-    return (Array.isArray(l) ? l : []).flatMap((x: Record<string, unknown> | null) => {
+    return exigirListado(r?.listaEmpresas ?? r?.Listado, r?.Cantidad).flatMap((fila) => {
+      const x = fila as Record<string, unknown> | null;
       const codigo = str(x?.CodigoEmpresa);
       return codigo === null ? [] : [{ codigo, nombre: str(x?.NombreEmpresa) ?? "" }];
     });

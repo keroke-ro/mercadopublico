@@ -67,6 +67,16 @@ describe("Cuota", () => {
     expect(e.tipo).toBe("cuota_insuficiente");
     expect(e.message).toMatch(/^la consulta necesita unas 1 consultas y quedan 0 de 1/);
   });
+
+  it("si no queda cuota, tampoco espera el ritmo ni toma la sonda del circuito", async () => {
+    const dormir = vi.fn(async () => {});
+    const { t } = armar([], { limiteDiario: 1, intervaloMs: 1000, dormir, circuito: { umbral: 1, enfriamientoMs: 0 } });
+    await t.v1("x");
+    t.circuitos.v1.falla();
+    expect(await fallo(t.v1("y"))).toMatchObject({ tipo: "cuota_insuficiente" });
+    expect(t.salud().v1.estado).toBe("abierto");
+    expect(dormir).not.toHaveBeenCalled();
+  });
 });
 
 describe("Circuito", () => {
@@ -242,6 +252,17 @@ describe("Transporte: red", () => {
     expect(pedidos).toEqual([{ url: "https://h/api/x.json?d=0&e=1%2C2&ticket=T", accept: "application/json" }]);
   });
 
+  it("tapa el ticket codificado en la URL y en el código de la causa de red", async () => {
+    const ticket = "token+/=";
+    const { t } = armar([], {
+      ticket, reintentos: 0, fetch: async (url) => {
+        throw Object.assign(new Error(String(url)), { cause: { code: ticket } });
+      },
+    });
+    const e = await fallo(t.v1("x"));
+    expect(e.cause).toMatchObject({ message: expect.stringContaining("ticket=***"), cause: { code: "***" } });
+  });
+
   it("el error de red no lleva el ticket en la causa", async () => {
     const conCodigo = Object.assign(new Error("GET https://h/?ticket=SECRETO falló"), { code: "ECONNRESET", cause: { code: "UND_ERR" } });
     const a = armar([conCodigo], { reintentos: 0, ticket: "SECRETO" });
@@ -348,8 +369,42 @@ describe("Transporte: red", () => {
     const { t } = armar([], { intervaloMs: 100 });
     await t.v1("a", {}, { signal: c.signal });
     await t.v1("b", {}, { signal: c.signal }); // con pausa de ritmo
-    await new Promise((r) => setImmediate(r)); // el finally de cancelable corre después de resolver
     expect(getEventListeners(c.signal, "abort")).toHaveLength(0);
+  });
+
+  it("el respaldo de AbortSignal.any suelta también las señales internas, aun al fallar", async () => {
+    (AbortSignal as { any?: unknown }).any = undefined;
+    const plazo = new AbortController();
+    vi.spyOn(AbortSignal, "timeout").mockReturnValue(plazo.signal);
+    const { t } = armar([ok, new Error("corte")], { reintentos: 0 });
+    await t.v1("a");
+    expect(getEventListeners(plazo.signal, "abort")).toHaveLength(0);
+    const ac = new AbortController();
+    await expect(t.v1("b", {}, ac)).rejects.toMatchObject({ tipo: "red" });
+    expect(getEventListeners(ac.signal, "abort")).toHaveLength(0);
+    expect(getEventListeners(plazo.signal, "abort")).toHaveLength(0);
+  });
+
+  it("no adjunta una lectura ya cancelada ni altera la petición que está en cola", async () => {
+    const { t, de } = armar();
+    const p = t.v1("x");
+    await expect(t.v1("x", {}, { signal: AbortSignal.abort("basta") })).rejects.toMatchObject({ tipo: "cancelada" });
+    await p;
+    expect(de("compartida")).toHaveLength(0);
+    expect(de("consulta")).toHaveLength(1);
+  });
+
+  it("v1 nunca manda el ticket en el encabezado y q en v1 conserva su reintento de 504", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response("", { status: 504 }))
+      .mockResolvedValueOnce(ok());
+    const { t } = armar([], { fetch });
+    await t.v1("x", { q: "papel" });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    for (const [url, init] of fetch.mock.calls) {
+      expect(new URL(String(url)).searchParams.get("ticket")).toBe("T");
+      expect(new Headers(init?.headers).has("ticket")).toBe(false);
+    }
   });
 });
 

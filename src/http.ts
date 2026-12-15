@@ -19,6 +19,8 @@ export interface EstadoCuota {
  */
 export class Cuota {
   private estado: EstadoCuota;
+  private total = 0;
+  private inicioDia = 0;
   /** Umbrales ya avisados hoy. */
   private avisados = new Set<number>();
 
@@ -36,6 +38,7 @@ export class Cuota {
     const dia = diaSantiago(this.ahora());
     if (this.estado.dia !== dia) {
       this.estado = { dia, usadas: 0 };
+      this.inicioDia = this.total;
       this.avisados.clear();
     }
     return this.estado;
@@ -43,6 +46,15 @@ export class Cuota {
 
   get usadas(): number {
     return this.hoy().usadas;
+  }
+  /** Intentos registrados desde que se creó el cliente, sin saldo inicial ni ajustes por cuota agotada. */
+  get intentos(): number {
+    return this.total;
+  }
+  /** Intentos registrados por este cliente en el día de Santiago. */
+  get intentosHoy(): number {
+    this.hoy();
+    return this.total - this.inicioDia;
   }
   get restante(): number {
     return Math.max(0, this.limite - this.usadas);
@@ -52,7 +64,13 @@ export class Cuota {
   }
 
   registrar(n = 1): void {
-    const usadas = (this.hoy().usadas += n);
+    this.hoy().usadas += n;
+    this.total += n;
+    this.notificar();
+  }
+
+  private notificar(): void {
+    const { usadas } = this.estado;
     for (const u of UMBRALES_CUOTA) {
       if (usadas < u * this.limite || this.avisados.has(u)) continue;
       this.avisados.add(u);
@@ -62,8 +80,9 @@ export class Cuota {
 
   /** La API dijo que la cuota se acabó: la cuenta local pasa a agotada para no seguir consultando hoy. */
   agotar(): void {
-    const falta = this.restante;
-    if (falta > 0) this.registrar(falta);
+    if (!this.restante) return;
+    this.estado.usadas = this.limite;
+    this.notificar();
   }
 
   /** Falla antes de empezar si la operación no cabe en lo que queda del día. */
@@ -156,7 +175,7 @@ export class Circuito {
    */
   anotar(e?: unknown): void {
     if (!(e instanceof MercadoPublicoError)) return e === undefined ? this.exito() : this.soltar();
-    if (e.tipo === "cancelada" || e.tipo === "circuito_abierto" || e.status === 504) this.soltar();
+    if (e.tipo === "cancelada" || e.tipo === "cuota_insuficiente" || e.tipo === "circuito_abierto" || e.status === 504) this.soltar();
     else if (CAIDAS.has(e.tipo)) this.falla();
     else this.exito();
   }
@@ -182,13 +201,17 @@ export interface Cancelable {
 const cancelada = (s: AbortSignal) => new MercadoPublicoError("cancelada", "Consulta cancelada", { cause: s.reason });
 
 /** `p`, o "cancelada" apenas `signal` aborte. */
-export function cancelable<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
+export function cancelable<T>(p: Promise<T>, signal?: AbortSignal, alCancelar?: () => void): Promise<T> {
   if (!signal) return p;
-  if (signal.aborted) return (p.catch(() => {}), Promise.reject(cancelada(signal)));
   return new Promise<T>((ok, mal) => {
-    const fin = () => mal(cancelada(signal));
-    signal.addEventListener("abort", fin, { once: true });
-    p.then(ok, mal).finally(() => signal.removeEventListener("abort", fin));
+    const fin = () => {
+      alCancelar?.();
+      mal(cancelada(signal));
+    };
+    if (signal.aborted) fin();
+    else signal.addEventListener("abort", fin, { once: true });
+    const quitar = () => signal.removeEventListener("abort", fin);
+    p.then((v) => { quitar(); ok(v); }, (e) => { quitar(); mal(e); });
   });
 }
 
@@ -223,7 +246,7 @@ const dormirReal = (ms: number, signal?: AbortSignal) =>
 export interface OpcionesTransporte {
   ticket: string;
   fetch?: typeof fetch;
-  /** Reintentos ante 10500, 5xx o corte de red. Por defecto 4. */
+  /** Máximo de reintentos ante 10500, 5xx o corte de red. Por defecto 4. Un 504 se repite a lo sumo una vez. */
   reintentos?: number;
   /** Base del backoff exponencial, en ms. Por defecto 1000. */
   esperaBaseMs?: number;
@@ -256,6 +279,24 @@ export interface OpcionesTransporte {
 
 type Params = Record<string, string | number | boolean | undefined | null | readonly (string | number)[]>;
 type Api = "v1" | "v2";
+type Pedido = { api: Api; url: string; visible: string; signal: AbortSignal; busqueda: boolean };
+type Pendiente = { control: AbortController; interesados: number; resultado: Promise<unknown> };
+type Ritmo = {
+  intervaloMs: number;
+  exitos: number;
+  ultima: number;
+  pausa?: { hasta: number; motivo: TipoError };
+};
+
+/** Serializa las tareas, incluso si la anterior falló. La cola no retiene la última respuesta. */
+export function enFila() {
+  let turno = Promise.resolve();
+  return <T>(tarea: () => Promise<T>) => {
+    const p = turno.then(tarea);
+    turno = p.then(() => {}, () => {});
+    return p;
+  };
+}
 
 /** Cola serial + ritmo + circuito + reintentos + cuota. Todas las consultas a la API pasan por aquí, de a una. */
 export class Transporte {
@@ -275,8 +316,13 @@ export class Transporte {
   };
   /** Uno por fuente. Los de los conversores los usa la cadena por defecto de `MercadoPublico`. */
   readonly circuitos: Record<Fuente, Circuito>;
-  private cola: Promise<unknown> = Promise.resolve();
-  private readonly ritmo: Record<Api, { intervaloMs: number; exitos: number; ultima: number }>;
+  // Cada API espera su propio ritmo y backoff. Solo los intentos listos compiten por el turno de red.
+  private readonly filas = { v1: enFila(), v2: enFila() };
+  private readonly enRed = enFila();
+  private readonly pendientes = new Map<string, Pendiente>();
+  private readonly ritmo: Record<Api, Ritmo>;
+  /** Reintentos ya concedidos que aún esperan turno y por eso no figuran en la ventana. */
+  private readonly reservados = new Set<Api>();
   /** true = reintento, de los últimos PRESUPUESTO_REINTENTOS.ventana intentos. */
   private ventana: boolean[] = [];
   private readonly o: Required<Omit<OpcionesTransporte, "cuota" | "limiteDiario" | "alEvento" | "ritmo" | "circuito">> & { ritmo: typeof RITMO };
@@ -314,15 +360,12 @@ export class Transporte {
 
   /** GET a la API v1. El ticket va en la query. Devuelve el JSON tal cual. */
   v1<T = unknown>(ruta: string, params: Params = {}, { signal }: Cancelable = {}): Promise<T> {
-    const url = armarUrl(this.o.baseV1, ruta, { ...params, ticket: this.o.ticket });
-    const visible = armarUrl(this.o.baseV1, ruta, params);
-    return this.enCola(() => this.consultar(url, visible, {}, "v1", signal), signal) as Promise<T>;
+    return this.pedir("v1", ruta, params, signal);
   }
 
   /** GET a la API v2 (Compra Ágil). El ticket va en un header. Devuelve `payload`. */
   v2<T = unknown>(ruta: string, params: Params = {}, { signal }: Cancelable = {}): Promise<T> {
-    const url = armarUrl(this.o.baseV2, ruta, params);
-    return this.enCola(() => this.consultar(url, url, { [HEADER_TICKET_V2]: this.o.ticket }, "v2", signal), signal) as Promise<T>;
+    return this.pedir("v2", ruta, params, signal);
   }
 
   /** Estado de cada fuente: circuito, caídas seguidas, última caída y, en v1/v2, la pausa actual. */
@@ -333,40 +376,86 @@ export class Transporte {
     return s;
   }
 
-  private enCola<T>(tarea: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-    // Si se cancela mientras espera turno, la tarea igual corre cuando le toque, pero solo para ver el signal y salir.
-    const p = this.cola.then(tarea);
-    this.cola = p.catch(() => {});
-    return cancelable(p, signal);
+  private async pedir<T>(api: Api, ruta: string, params: Params, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) throw cancelada(signal);
+    const url = armarUrl(api === "v1" ? this.o.baseV1 : this.o.baseV2, ruta, params);
+    const visible = url.href;
+    const clave = `${api}:${visible}`;
+    let pedido = this.pendientes.get(clave);
+    if (pedido) {
+      pedido.interesados++;
+      emitir(this.alEvento, { tipo: "compartida", fuente: api, url: visible });
+    } else {
+      if (api === "v1") url.searchParams.set("ticket", this.o.ticket);
+      const control = new AbortController();
+      const recibido = this.o.ahora().getTime();
+      const busqueda = api === "v2" && url.searchParams.has("q");
+      const datos = { api, url: url.href, visible, signal: control.signal, busqueda };
+      const resultado = this.filas[api](async () => {
+        try {
+          return await this.consultar(datos, recibido);
+        } finally {
+          this.reservados.delete(api);
+          // Si se cancelaron todos, ya puede haber otro pedido de la misma URL.
+          if (this.pendientes.get(clave)?.control === control) this.pendientes.delete(clave);
+        }
+      });
+      pedido = { control, interesados: 1, resultado };
+      this.pendientes.set(clave, pedido);
+    }
+    const valor = await cancelable(pedido.resultado, signal, () => {
+      if (--pedido.interesados === 0) {
+        if (this.pendientes.get(clave) === pedido) this.pendientes.delete(clave);
+        pedido.control.abort(signal?.reason);
+      }
+    });
+    // Los parsers exponen raw. Un consumidor nunca debe poder modificar el resultado de otro.
+    return (pedido.interesados > 1 ? structuredClone(valor) : valor) as T;
   }
 
-  private async consultar(url: string, visible: string, headers: Record<string, string>, api: Api, signal?: AbortSignal): Promise<unknown> {
+  private async consultar(pedido: Pedido, desde: number): Promise<unknown> {
+    const { api, signal } = pedido;
     const circuito = this.circuitos[api];
+    const ritmo = this.ritmo[api];
+    let reintentarDesde = -Infinity;
     for (let intento = 1; ; intento++) {
-      if (signal?.aborted) throw cancelada(signal);
+      if (signal.aborted) throw cancelada(signal);
       // La cuota primero: si fallara después de pasar el circuito a semiabierto, la sonda quedaría tomada para siempre.
-      if (this.cuota.restante <= 0) this.cuota.exigir(1, "la consulta");
+      this.cuota.exigir(1, "la consulta");
+      const ahora = this.o.ahora().getTime();
+      const pausa = ritmo.pausa;
+      if (pausa && pausa.hasta - ahora > this.o.timeoutMs) {
+        throw new MercadoPublicoError(pausa.motivo, `La API ${api} pidió esperar antes de volver a consultar (Retry-After)`, { reintentarEnMs: pausa.hasta - ahora });
+      }
       circuito.exigir();
-      this.anotarIntento(intento > 1);
       try {
-        const r = await this.unaVez(url, visible, headers, api, intento, signal);
+        const espera = Math.max(ritmo.ultima + ritmo.intervaloMs, pausa?.hasta ?? -Infinity, reintentarDesde) - ahora;
+        if (espera > 0) await cancelable(this.o.dormir(espera, signal), signal);
+        const r = await this.enRed(() => this.unaVez(pedido, intento, desde));
         circuito.anotar();
         this.ajustarRitmo(api, true);
         return r;
       } catch (e) {
         circuito.anotar(e);
-        if (e instanceof MercadoPublicoError && e.tipo === "simultaneas") this.ajustarRitmo(api, false);
-        if (e instanceof MercadoPublicoError && e.tipo === "cuota_agotada") this.cuota.agotar();
-        // Un 504 se reintenta una sola vez: si la consulta es demasiado cara, insistir solo gasta cuota y minutos.
-        const tope = e instanceof MercadoPublicoError && e.status === 504 ? Math.min(1, this.o.reintentos) : this.o.reintentos;
-        if (!(e instanceof MercadoPublicoError) || !e.reintentable || intento > tope) throw e;
+        if (!(e instanceof MercadoPublicoError) || !e.reintentable) throw e;
+        if (e.tipo === "simultaneas") this.ajustarRitmo(api, false);
+        desde = this.o.ahora().getTime();
+        // Se respeta también si se canceló la espera o el usuario desactivó los reintentos.
+        if (e.reintentarEnMs) ritmo.pausa = { hasta: desde + e.reintentarEnMs, motivo: e.tipo };
+        if (intento > this.o.reintentos || (e.reintentarEnMs ?? 0) > this.o.timeoutMs) throw e;
+        // El gateway corta búsquedas de texto de Compra Ágil a los ~30 s incluso con filtros.
+        // Repetirlas al llegar al límite vuelve a costar otros 30 s, también si ganó el timeout local.
+        const timeout = e.tipo === "red" && e.cause instanceof Error && e.cause.name === "TimeoutError";
+        if (pedido.busqueda && (e.status === 504 || timeout)) throw e;
+        if (e.status === 504 && intento > 1) throw e;
         // Con el circuito recién abierto o sin presupuesto, se entrega el error real en vez de esperar para nada.
-        if (circuito.estado === "abierto" || !this.hayPresupuesto()) throw e;
+        if (circuito.estado === "abierto" || !this.hayPresupuesto() || !this.cuota.restante) throw e;
+        this.reservados.add(api);
         // Backoff exponencial con jitter: entre la mitad y el total de base·2^(intento-1).
         const base = this.o.esperaBaseMs * 2 ** (intento - 1);
-        const esperaMs = Math.round(base / 2 + Math.random() * (base / 2));
+        const esperaMs = Math.max(e.reintentarEnMs ?? 0, Math.round(base / 2 + Math.random() * (base / 2)));
+        reintentarDesde = desde + esperaMs;
         emitir(this.alEvento, { tipo: "reintento", fuente: api, motivo: e.tipo, intento: intento + 1, esperaMs });
-        await cancelable(this.o.dormir(esperaMs, signal), signal);
       }
     }
   }
@@ -378,7 +467,7 @@ export class Transporte {
 
   /** ¿Cabe un reintento más? Siempre caben `reintentos` en la ventana, para que una sola consulta pueda usarlos. */
   private hayPresupuesto(): boolean {
-    const usados = this.ventana.filter(Boolean).length;
+    const usados = this.reservados.size + this.ventana.filter(Boolean).length;
     return usados < Math.max(this.o.reintentos, this.o.presupuestoReintentos * this.ventana.length);
   }
 
@@ -396,34 +485,38 @@ export class Transporte {
     if (r.intervaloMs !== antes) emitir(this.alEvento, { tipo: "ritmo", fuente: api, intervaloMs: r.intervaloMs });
   }
 
-  private async unaVez(url: string, visible: string, headers: Record<string, string>, api: Api, intento: number, signal?: AbortSignal): Promise<unknown> {
-    const r = this.ritmo[api];
-    const espera = r.ultima + r.intervaloMs - this.o.ahora().getTime();
-    if (espera > 0) await cancelable(this.o.dormir(espera, signal), signal);
-    if (signal?.aborted) throw cancelada(signal);
+  private async unaVez({ url, visible, api, signal }: Pedido, intento: number, desde: number): Promise<unknown> {
+    if (signal.aborted) throw cancelada(signal);
+    // La otra API pudo consumir la última consulta mientras esperábamos turno.
+    this.cuota.exigir(1, "la consulta");
+    this.reservados.delete(api);
+    this.anotarIntento(intento > 1);
     const t0 = this.o.ahora().getTime();
-    r.ultima = t0;
+    this.ritmo[api].ultima = t0;
+    this.ritmo[api].pausa = undefined;
     this.cuota.registrar();
     let status: number | null = null;
     const host = new URL(url).host;
     let soltar = () => {};
     try {
       let res: Response;
-      const senal = unirSeñales(signal ? [signal, AbortSignal.timeout(this.o.timeoutMs)] : [AbortSignal.timeout(this.o.timeoutMs)]);
+      const senal = unirSeñales([signal, AbortSignal.timeout(this.o.timeoutMs)]);
       soltar = senal.soltar;
+      const headers: Record<string, string> = { accept: "application/json" };
+      if (api === "v2") headers[HEADER_TICKET_V2] = this.o.ticket;
       try {
-        res = await cancelable(this.o.fetch(url, { headers: { accept: "application/json", ...headers }, signal: senal.signal }), signal);
+        res = await cancelable(this.o.fetch(url, { headers, signal: senal.signal }), senal.signal);
       } catch (e) {
-        if (signal?.aborted) throw cancelada(signal);
-        throw new MercadoPublicoError("red", `No se pudo conectar con ${host}`, { cause: this.sinTicket(e) });
+        if (signal.aborted) throw cancelada(signal);
+        throw new MercadoPublicoError("red", `No se pudo conectar con ${host}`, { cause: this.sinTicket(senal.signal.reason ?? e) });
       }
       status = res.status;
       let texto: string;
       try {
-        texto = await cancelable(res.text(), signal);
+        texto = await cancelable(res.text(), senal.signal);
       } catch (e) {
-        if (signal?.aborted) throw cancelada(signal);
-        throw new MercadoPublicoError("red", `Se cortó la respuesta de ${host}`, { cause: this.sinTicket(e) });
+        if (signal.aborted) throw cancelada(signal);
+        throw new MercadoPublicoError("red", `Se cortó la respuesta de ${host}`, { cause: this.sinTicket(senal.signal.reason ?? e) });
       }
       let cuerpo: unknown;
       try {
@@ -431,12 +524,13 @@ export class Transporte {
       } catch {
         if (res.ok) throw new MercadoPublicoError("respuesta_invalida", "La API respondió algo que no es JSON", { status: res.status });
       }
-      const error = clasificar(res.status, cuerpo, api);
+      const error = clasificar(res.status, cuerpo, api, retryAfter(res.headers?.get("retry-after"), this.o.ahora()));
+      if (error?.tipo === "cuota_agotada") this.cuota.agotar();
       if (error) throw error;
       return api === "v2" ? (cuerpo as { payload?: unknown }).payload : cuerpo;
     } finally {
       soltar();
-      emitir(this.alEvento, { tipo: "consulta", fuente: api, url: visible, status, ms: this.o.ahora().getTime() - t0, intento });
+      emitir(this.alEvento, { tipo: "consulta", fuente: api, url: visible, status, ms: this.o.ahora().getTime() - t0, esperaMs: t0 - desde, intento });
     }
   }
 
@@ -445,9 +539,10 @@ export class Transporte {
    * lleva el ticket en la URL. Se conserva nombre, mensaje y `code` (también el de `cause`), que es lo útil para depurar.
    */
   private sinTicket(e: unknown): Error {
-    const tapar = (t: unknown) => String(t ?? "").replaceAll(this.o.ticket, "***");
+    const codificado = new URLSearchParams({ ticket: this.o.ticket }).toString().slice("ticket=".length);
+    const tapar = (t: unknown) => String(t ?? "").replaceAll(codificado, "***").replaceAll(this.o.ticket, "***");
     const x = (e ?? {}) as { name?: string; message?: string; code?: string; cause?: { code?: string } };
-    const limpio = new Error(tapar(x.message ?? e), x.cause?.code ? { cause: { code: x.cause.code } } : undefined) as Error & { code?: string };
+    const limpio = new Error(tapar(x.message ?? e), x.cause?.code ? { cause: { code: tapar(x.cause.code) } } : undefined) as Error & { code?: string };
     limpio.name = x.name ?? "Error";
     if (x.code) limpio.code = tapar(x.code);
     return limpio;
@@ -458,13 +553,29 @@ export class Transporte {
 export const BASE_V2 = "https://api2.mercadopublico.cl/v2";
 export const HEADER_TICKET_V2 = "ticket";
 
-function armarUrl(base: string, ruta: string, params: Params): string {
+function armarUrl(base: string, ruta: string, params: Params): URL {
   const url = new URL(`${base.replace(/\/$/, "")}/${ruta.replace(/^\//, "")}`);
+  url.hash = "";
   for (const [k, v] of Object.entries(params)) {
-    if (v === undefined || v === null || v === "") continue;
+    if (v === undefined || v === null || v === "" || (Array.isArray(v) && !v.length)) continue;
     url.searchParams.set(k, Array.isArray(v) ? v.join(",") : String(v));
   }
-  return url.toString();
+  // El ticket solo lo aporta el cliente. Ni la clave compartida ni los eventos deben contenerlo.
+  for (const k of [...url.searchParams.keys()]) if (k.toLowerCase() === "ticket") url.searchParams.delete(k);
+  url.searchParams.sort();
+  return url;
+}
+
+function retryAfter(valor: string | null | undefined, ahora: Date): number | undefined {
+  if (!valor) return;
+  if (/^\d+$/.test(valor)) {
+    const ms = Number(valor) * 1000;
+    return Number.isSafeInteger(ms) ? ms : undefined;
+  }
+  // No dejar que Date.parse interprete, por ejemplo, "-1" como enero de 2001.
+  if (!/GMT$/i.test(valor)) return;
+  const fecha = Date.parse(valor);
+  if (Number.isFinite(fecha)) return Math.max(0, fecha - ahora.getTime());
 }
 
 const TICKET_INVALIDO = /ticket.*(no es v[aá]lido|no v[aá]lido|inv[aá]lido|no existe)/;
@@ -474,16 +585,16 @@ const CUOTA_AGOTADA = /cuota|l[ií]mite (diario|de (solicitudes|peticiones|consu
  * Error de cualquiera de los dos formatos: v1 {Codigo, Mensaje} o v2 {success:"NOK", errors:[{codigo, mensaje}]}.
  * Decide primero por código y status; el texto del mensaje es el último recurso porque la v1 no documenta sus códigos.
  */
-function clasificar(status: number, cuerpo: unknown, api: "v1" | "v2"): MercadoPublicoError | undefined {
+function clasificar(status: number, cuerpo: unknown, api: Api, reintentarEnMs?: number): MercadoPublicoError | undefined {
   const c = cuerpo && typeof cuerpo === "object" && !Array.isArray(cuerpo) ? (cuerpo as Record<string, unknown>) : undefined;
   let codigo: number | string | undefined;
   let mensaje: string | undefined;
-  if (api === "v1" && c && "Codigo" in c && !("Listado" in c)) {
+  if (api === "v1" && c && ("Codigo" in c || (status === 429 && "Mensaje" in c)) && !("Listado" in c)) {
     codigo = c.Codigo as number | string;
     mensaje = String(c.Mensaje ?? "");
-  } else if (api === "v2" && c && c.success !== "OK" && c.success !== true && c.errors) {
+  } else if (api === "v2" && c && c.success !== "OK" && c.success !== true && (c.errors || c.success === "NOK" || c.success === "ERROR")) {
     // success llega como "NOK" (error del pedido) o "ERROR" (falla interna, visto con HTTP 500).
-    const errs = (Array.isArray(c.errors) ? c.errors : [c.errors]) as ({ codigo?: string; mensaje?: string } | string | null)[];
+    const errs = (Array.isArray(c.errors) ? c.errors : c.errors ? [c.errors] : []) as ({ codigo?: string; mensaje?: string } | string | null)[];
     codigo = typeof errs[0] === "object" ? errs[0]?.codigo : undefined;
     mensaje = errs.map((e) => (typeof e === "object" && e ? (e.mensaje ?? JSON.stringify(e)) : String(e))).join("; ");
   } else if (api === "v2" && c && status >= 400 && typeof c.mensaje === "string") {
@@ -498,22 +609,23 @@ function clasificar(status: number, cuerpo: unknown, api: "v1" | "v2"): MercadoP
   const texto = (mensaje ?? "").toLowerCase();
   let tipo: TipoError;
   const codigoHttp5xx = Number(codigo) >= 500 && Number(codigo) < 600;
+  // 10500 / simultáneas siempre es transitorio, incluso si llega con HTTP 429 en v2.
   if (Number(codigo) === 10500 || /simult[aá]ne/.test(texto)) tipo = "simultaneas";
-  // Cuota agotada solo si el mensaje lo dice, o si la v2 lo informa con su código 429 documentado.
   else if (CUOTA_AGOTADA.test(texto) && (status === 429 || codigo !== undefined)) tipo = "cuota_agotada";
+  // En v2 un 429 sin indicio de simultaneidad significa cuota agotada (guía §4.2).
   else if (api === "v2" && (status === 429 || Number(codigo) === 429)) tipo = "cuota_agotada";
   // Un 429 de la v1 sin mensaje de cuota (cuerpo vacío, HTML de un proxy, 10500 cortado) es freno por ritmo: se reintenta.
   else if (api === "v1" && status === 429) tipo = "simultaneas";
-  else if (status === 401 || status === 403) tipo = "ticket_invalido";
+  else if (status === 401 || status === 403 || (api === "v2" && [401, 403].includes(Number(codigo)))) tipo = "ticket_invalido";
   else if (api === "v1" && codigo !== undefined && TICKET_INVALIDO.test(texto)) tipo = "ticket_invalido";
   // En la v1 el status HTTP no es confiable: un Codigo propio (10300…) es error del pedido aunque venga con 500.
   // Un Codigo que es un 5xx HTTP, en cambio, es falla del servidor.
   else if (api === "v1" && codigo !== undefined && !codigoHttp5xx) tipo = "parametros";
-  else if (status === 404) tipo = "no_encontrado";
-  else if (status >= 500 || codigoHttp5xx) tipo = "servidor";
+  else if (status === 404 || (api === "v2" && Number(codigo) === 404)) tipo = "no_encontrado";
+  else if (status >= 500 || codigoHttp5xx || (api === "v2" && c?.success === "ERROR")) tipo = "servidor";
   else if (mensaje !== undefined || status === 400 || status === 422) tipo = "parametros";
   else tipo = "respuesta_invalida";
 
-  const sinMensaje = status === 504 ? "La API no respondió a tiempo (HTTP 504). Suele pasar con consultas amplias: acótala con región o fechas" : `HTTP ${status}`;
-  return new MercadoPublicoError(tipo, mensaje || sinMensaje, { status, codigo });
+  const sinMensaje = status === 504 ? "La API no respondió a tiempo (HTTP 504). Si la consulta es amplia, acótala con región o fechas" : status < 400 ? "La API rechazó la consulta" : `HTTP ${status}`;
+  return new MercadoPublicoError(tipo, mensaje || sinMensaje, { status, codigo, reintentarEnMs });
 }

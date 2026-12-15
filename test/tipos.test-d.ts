@@ -4,6 +4,7 @@ import {
   MercadoPublico,
   MercadoPublicoError,
   type CompraAgil,
+  type Evento,
   type Licitacion,
   type OrdenCompra,
   type Proceso,
@@ -25,6 +26,14 @@ describe("modelo", () => {
 });
 
 describe("cliente", () => {
+  test("las llamadas agrupadas y la espera tienen eventos tipados", () => {
+    expectTypeOf<Extract<Evento, { tipo: "compartida" }>>().toEqualTypeOf<{ tipo: "compartida"; fuente: "v1" | "v2"; url: string }>();
+    expectTypeOf<Extract<Evento, { tipo: "consulta" }>["esperaMs"]>().toEqualTypeOf<number | undefined>();
+    expectTypeOf<MercadoPublicoError["reintentarEnMs"]>().toEqualTypeOf<number | undefined>();
+    expectTypeOf(mp.cuota.intentos).toEqualTypeOf<number>();
+    expectTypeOf(mp.cuota.intentosHoy).toEqualTypeOf<number>();
+  });
+
   test("porCodigo devuelve el tipo exacto o null", () => {
     expectTypeOf(mp.licitaciones.porCodigo).returns.toEqualTypeOf<Promise<Licitacion | null>>();
     expectTypeOf(mp.ordenes.porCodigo).returns.toEqualTypeOf<Promise<OrdenCompra | null>>();

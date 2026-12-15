@@ -65,7 +65,8 @@ describe("CompraAgilApi.listar", () => {
   });
 
   it("con 0 resultados gasta una sola consulta", async () => {
-    const vacio = { success: "OK", trace: null, errors: null, payload: { items: [], paginacion: { total_paginas: 0, numero_pagina: 1, tamano_pagina: 50, total_resultados: 0 } } };
+    // Sin resultados la API real devuelve tamano_pagina 0 aunque se haya pedido un tamaño mayor.
+    const vacio = { success: "OK", trace: null, errors: null, payload: { items: [], paginacion: { total_paginas: 0, numero_pagina: 1, tamano_pagina: 0, total_resultados: 0 } } };
     const { ca, t } = api(new Response(JSON.stringify(vacio)));
     expect(await todos(ca.listar({ ttlCambioMs: 300000 }))).toEqual([]);
     expect(t.cuota.usadas).toBe(1);
@@ -93,6 +94,19 @@ describe("CompraAgilApi.listar", () => {
     ["región 17", { region: [17] }],
     ["estado oc_emitida (la API lo rechaza)", { estado: ["oc_emitida" as "publicada"] }],
     ["fecha inválida", { publicadoDesde: "ayer" }],
+    ["día imposible con hora", { publicadoDesde: "2026-02-30T10:00:00Z" }],
+    ["mes imposible", { cambioDesde: "2026-13-01" }],
+    ["cambios invertidos", { cambioDesde: "2026-10-01", cambioHasta: "2026-09-30" }],
+    ["publicación invertida entre zonas", { publicadoDesde: "2026-10-01T00:00:00-03:00", publicadoHasta: "2026-10-01T02:59:59Z" }],
+    ["ventana negativa", { ttlCambioMs: -1 }],
+    ["ventana fraccionaria", { ttlCambioMs: 1.1 }],
+    ["ventana vacía con otro filtro", { region: [13], ttlCambioMs: 0 }],
+    ["ventana infinita", { ttlCambioMs: Infinity }],
+    ["orden inválido", { region: [13], ordenarPor: "monto" as never }],
+    ["q en blanco", { q: "   " }],
+    ["RUT inválido", { region: [13], rutOrganismo: "xxx" }],
+    ["región en texto", { region: "13" as never }],
+    ["estado en texto", { estado: "publicada" as never }],
     ["sin filtros de la API (responde 500)", { rutOrganismo: "61608000-5", tamanoPagina: 20, estado: [] }],
   ])("rechaza %s antes de consultar", async (_, filtros) => {
     const { ca, t, pedidos } = api(res("listado-p1"));
@@ -101,6 +115,42 @@ describe("CompraAgilApi.listar", () => {
     expect(err).toMatchObject({ tipo: "parametros" });
     expect(pedidos).toHaveLength(0);
     expect(t.cuota.usadas).toBe(0);
+  });
+
+  it.each([0, -1, 2.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])("rechaza la página %s sin consultar", async (n) => {
+    const { ca, t } = api();
+    await expect(ca.pagina({ region: [13] }, n)).rejects.toMatchObject({ tipo: "parametros" });
+    expect(t.cuota.usadas).toBe(0);
+  });
+
+  it("recorta q e id, omite listas vacías y normaliza el RUT local sin guion", async () => {
+    const { ca, pedidos } = api(res("listado-p1"), res("listado-p1"));
+    const p = await ca.pagina({ q: "  papel  ", region: [], estado: [], rutOrganismo: "616080005" }, 1);
+    expect(p.items.map((it) => it.codigo)).toEqual(["1057539-228-COT26"]);
+    expect(Object.fromEntries(pedidos[0]!.url.searchParams)).toEqual({ q: "papel", tamano_pagina: "50", numero_pagina: "1" });
+    await ca.pagina({ id: " 1057539-228-COT26 " }, 1);
+    expect(pedidos[1]!.url.searchParams.get("id")).toBe("1057539-228-COT26");
+  });
+
+  it.each([
+    null,
+    {},
+    { items: [], paginacion: { total_resultados: 9 } },
+    { items: [], paginacion: { numero_pagina: 1, total_paginas: -1, total_resultados: 0 } },
+    { items: [], paginacion: { numero_pagina: 1, total_paginas: 0, total_resultados: 1 } },
+    { items: [], paginacion: { numero_pagina: 1, total_paginas: 2, total_resultados: 10 } },
+    { items: [{}], paginacion: { numero_pagina: 1, total_paginas: 1, total_resultados: 0 } },
+    { items: [{}], paginacion: { numero_pagina: 1, total_paginas: 1000, total_resultados: 1 } },
+    { items: {}, paginacion: { numero_pagina: 1, total_paginas: 1, total_resultados: 1 } },
+  ])("no da por terminada la búsqueda ante una página inválida (%j)", async (payload) => {
+    const { ca } = api(Response.json({ success: "OK", payload }));
+    await expect(todos(ca.listar({ q: "papel" }))).rejects.toMatchObject({ tipo: "respuesta_invalida" });
+  });
+
+  it("si la API repite la página anterior, falla en lugar de entregar duplicados", async () => {
+    const { ca, t } = api(res("listado-p1"), res("listado-p1"));
+    await expect(todos(ca.listar({ region: [13] }))).rejects.toMatchObject({ tipo: "respuesta_invalida" });
+    expect(t.cuota.usadas).toBe(2);
   });
 
   it("el NOK de la API sale como error tipado", async () => {

@@ -18,8 +18,10 @@ export type Fuente = "v1" | "v2" | "mindicador" | "bcentral" | "paridad";
 export type EstadoCircuito = "cerrado" | "abierto" | "semiabierto";
 
 export type Evento =
-  /** Una consulta HTTP terminó (bien o mal). La URL nunca incluye el ticket. */
-  | { tipo: "consulta"; fuente: Fuente; url: string; status: number | null; ms: number; intento: number }
+  /** Un intento HTTP terminó. `ms` mide la petición y `esperaMs` la cola y las pausas previas a este intento. */
+  | { tipo: "consulta"; fuente: Fuente; url: string; status: number | null; ms: number; intento: number; esperaMs?: number }
+  /** Otra llamada se sumó al mismo GET pendiente, sin gastar una consulta adicional. */
+  | { tipo: "compartida"; fuente: "v1" | "v2"; url: string }
   /** Se va a reintentar después de `esperaMs`. */
   | { tipo: "reintento"; fuente: Fuente; motivo: string; intento: number; esperaMs: number }
   /** Cambió la pausa entre consultas (ritmo adaptativo ante 10500). */
