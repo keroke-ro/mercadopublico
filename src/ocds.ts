@@ -184,7 +184,8 @@ async function* lineas(s: ReadableStream<Uint8Array>): AsyncGenerator<string> {
 }
 
 type Obj = Record<string, unknown>;
-const obj = (x: unknown): Obj => (x && typeof x === "object" && !Array.isArray(x) ? (x as Obj) : {});
+const VACIO: Obj = Object.freeze({});
+const obj = (x: unknown): Obj => (x && typeof x === "object" && !Array.isArray(x) ? (x as Obj) : VACIO);
 const lista = (x: unknown): Obj[] => (Array.isArray(x) ? x.map(obj) : []);
 
 /**
@@ -262,7 +263,12 @@ function proceso(r: Obj, avisar?: (a: Aviso) => void): Proceso {
   if (!codigo) throw new TypeError("No es una release OCDS: falta tender.id y ocid");
   const tipo = tipoDesdeCodigo(codigo);
   const partes = lista(r.parties);
-  const parte = (id: unknown) => (id == null ? undefined : partes.find((p) => p.id === id));
+  const indicePartes = new Map<unknown, { p: Obj; i: number }>();
+  for (let i = 0; i < partes.length; i++) {
+    const p = partes[i]!;
+    if (p.id != null && !indicePartes.has(p.id)) indicePartes.set(p.id, { p, i });
+  }
+  const parte = (id: unknown) => (id == null ? undefined : indicePartes.get(id)?.p);
   const awards = lista(r.awards);
   const a0 = awards[0] ?? {};
   // Hay sufijos de OC fuera de TD/CM (p. ej. CT); el award de una OC dice "N-Orden de Compra …".
@@ -306,13 +312,14 @@ function proceso(r: Obj, avisar?: (a: Aviso) => void): Proceso {
     ...lista(t.tenderers).map((s, j) => [`tender.tenderers.${j}`, s] as const),
   ];
   for (const [ruta, s] of refs) {
-    const p = parte(s.id);
+    const entrada = s.id == null ? undefined : indicePartes.get(s.id);
+    const p = entrada?.p;
     const persona = esPersonaNatural(rut(p));
     const [empresa, sucursal] = (str(s.name) ?? str(p?.name) ?? "").split(" | ");
     if (!persona && !(sucursal && sucursal !== empresa)) continue;
     anotar(`${ruta}.name`, s.name);
-    if (!p) continue;
-    const k = partes.indexOf(p);
+    if (!entrada || !p) continue;
+    const k = entrada.i;
     anotar(`parties.${k}.name`, p.name);
     if (persona) for (const c of ["id", "legalName"]) anotar(`parties.${k}.identifier.${c}`, obj(p.identifier)[c]);
   }

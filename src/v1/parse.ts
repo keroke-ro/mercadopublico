@@ -213,7 +213,8 @@ export const CAMPOS_PERSONALES_V1: readonly string[] = [
 const PERSONALES = new Set(CAMPOS_PERSONALES_V1);
 
 type Obj = Record<string, unknown>;
-const obj = (x: unknown): Obj => (x && typeof x === "object" && !Array.isArray(x) ? (x as Obj) : {});
+const VACIO: Obj = Object.freeze({});
+const obj = (x: unknown): Obj => (x && typeof x === "object" && !Array.isArray(x) ? (x as Obj) : VACIO);
 const lista = (x: unknown): Obj[] => (Array.isArray(x) ? x.map(obj) : []);
 
 function fecha(x: unknown): string | null {
@@ -226,23 +227,35 @@ function fecha(x: unknown): string | null {
 
 /** Recorre el objeto y junta los campos personales; la clave es la ruta original unida con ".". */
 function personales(raw: unknown): Record<string, string> | null {
-  const out: Record<string, string> = {};
+  let out: Record<string, string> | null = null;
   const visitar = (x: unknown, ruta: string) => {
     if (!x || typeof x !== "object") return;
-    for (const [k, v] of Object.entries(x)) {
-      const r = ruta ? `${ruta}.${k}` : k;
+    if (Array.isArray(x)) {
+      for (let i = 0; i < x.length; i++) {
+        const v = x[i];
+        if (v && typeof v === "object") visitar(v, ruta ? `${ruta}.${i}` : String(i));
+      }
+      return;
+    }
+    const o = x as Record<string, unknown>;
+    for (const k in o) {
+      if (!Object.hasOwn(o, k)) continue;
+      const v = o[k];
       if (PERSONALES.has(k)) {
         const s = str(v);
-        if (s !== null) out[r] = s;
-      } else visitar(v, r);
+        if (s !== null) (out ??= {})[ruta ? `${ruta}.${k}` : k] = s;
+      } else if (v && typeof v === "object") {
+        visitar(v, ruta ? `${ruta}.${k}` : k);
+      }
     }
   };
   visitar(raw, "");
-  return Object.keys(out).length ? out : null;
+  return out;
 }
 
 function comprador(x: unknown): Comprador | null {
-  const c = obj(x);
+  if (!x || typeof x !== "object" || Array.isArray(x)) return null;
+  const c = x as Obj;
   if (!Object.keys(c).length) return null;
   return {
     codigoOrganismo: str(c.CodigoOrganismo),
@@ -273,10 +286,11 @@ export function parseLicitacion(raw: unknown, o?: { avisar?: (a: Aviso) => void 
   const e = estado(ESTADO_LICITACION, r.CodigoEstado, r.Estado);
   const tipo = str(r.Tipo) ?? tipoDesdeCodigo(r.CodigoExterno);
 
-  const items: Item[] = lista(obj(r.Items).Listado).map((i) => {
+  const listadoItems = r.Items ? obj(r.Items).Listado : undefined;
+  const items: Item[] = listadoItems ? lista(listadoItems).map((i) => {
     const a = obj(i.Adjudicacion);
     const unitario = num(a.MontoUnitario);
-    const proveedor: Proveedor | null = Object.keys(a).length ? { rut: str(a.RutProveedor), nombre: str(a.NombreProveedor), codigo: null } : null;
+    const proveedor: Proveedor | null = a !== VACIO && Object.keys(a).length ? { rut: str(a.RutProveedor), nombre: str(a.NombreProveedor), codigo: null } : null;
     return {
       codigoProducto: entero(i.CodigoProducto) || null,
       nombre: str(i.NombreProducto),
@@ -288,7 +302,7 @@ export function parseLicitacion(raw: unknown, o?: { avisar?: (a: Aviso) => void 
       total: producto(unitario, num(a.Cantidad ?? a.CantidadAdjudicada), r.Moneda, d),
       proveedor,
     };
-  });
+  }) : [];
 
   return {
     tipo: "licitacion",
@@ -329,7 +343,8 @@ export function parseOrdenCompra(raw: unknown, o?: { avisar?: (a: Aviso) => void
   const codigoTipo = str(r.CodigoTipo);
   const tipoOC = codigoTipo !== null && Object.hasOwn(TIPO_OC, codigoTipo) ? TIPO_OC[Number(codigoTipo) as keyof typeof TIPO_OC][0] : null;
 
-  const items: Item[] = lista(obj(r.Items).Listado).map((i) => {
+  const listadoItems = r.Items ? obj(r.Items).Listado : undefined;
+  const items: Item[] = listadoItems ? lista(listadoItems).map((i) => {
     const mon = i.Moneda ?? r.TipoMoneda;
     return {
       codigoProducto: entero(i.CodigoProducto) || null,
@@ -342,7 +357,7 @@ export function parseOrdenCompra(raw: unknown, o?: { avisar?: (a: Aviso) => void
       total: num(i.Total) ? monto(i.Total, mon, d) : producto(num(i.PrecioNeto), num(i.Cantidad), mon, d),
       proveedor: null,
     };
-  });
+  }) : [];
 
   return {
     tipo: "orden_compra",
@@ -360,7 +375,7 @@ export function parseOrdenCompra(raw: unknown, o?: { avisar?: (a: Aviso) => void
     origen: "v1",
     raw,
     tipoOrden: str(r.Tipo) ?? tipoOC,
-    proveedor: Object.keys(p).length ? { rut: str(p.RutSucursal), nombre: str(p.Nombre), codigo: str(p.Codigo) } : null,
+    proveedor: p !== VACIO && Object.keys(p).length ? { rut: str(p.RutSucursal), nombre: str(p.Nombre), codigo: str(p.Codigo) } : null,
     // Las OC de Compra Ágil y de Trato Directo vienen sin CodigoLicitacion pero con el código en el nombre:
     // "…ID:1002772-2662-COT26…", "CAJAS MEGA BOX 1002584-93-COT26", "…Trato Directo ID 1016414-13-FTD26".
     procesoOrigen: str(r.CodigoLicitacion) ?? /(?<![\w-])(\d+-\d+-(?:COT|FTD)\d{2})(?![\w-])/.exec(str(r.Nombre) ?? "")?.[1] ?? null,

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import type { Licitacion, OrdenCompra, Proceso } from "../src/modelo.js";
-import { CAMPOS_PERSONALES_OCDS, leerOcds, urlOcds } from "../src/ocds.js";
+import { CAMPOS_PERSONALES_OCDS, desdeOcds, leerOcds, urlOcds } from "../src/ocds.js";
 import { OCULTO, ocultarPersonales } from "../src/personales.js";
 
 // Línea real de OCP (docs/api-notes.md §7): OC de Convenio Marco.
@@ -186,5 +186,19 @@ describe("leerOcds", () => {
   it("urlOcds apunta al espejo de OCP", () => {
     expect(urlOcds(2026)).toBe("https://data.open-contracting.org/en/publication/144/download?name=2026.jsonl.gz");
     expect(urlOcds("full")).toContain("name=full.jsonl.gz");
+  });
+
+  it("el índice de parties conserva la primera entrada ante IDs repetidos", () => {
+    const duplicada = {
+      ...licitacion,
+      parties: [
+        { id: "CL-MP-1", name: "PRIMERA | UNO", identifier: { scheme: "CL-RUT", id: "123456785" } },
+        { id: "CL-MP-1", name: "SEGUNDA | DOS", identifier: { scheme: "CL-RUT", id: "760000000" } },
+      ],
+      tender: { ...licitacion.tender, tenderers: [{ id: "CL-MP-1", name: "PRIMERA | UNO" }] },
+    };
+    const [p] = desdeOcds(duplicada);
+    expect(p?.personales).toMatchObject({ "parties.0.name": "PRIMERA | UNO", "parties.0.identifier.id": "123456785" });
+    expect(p?.personales).not.toHaveProperty("parties.1.name");
   });
 });
