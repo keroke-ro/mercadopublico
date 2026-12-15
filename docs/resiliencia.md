@@ -9,11 +9,13 @@ La API de Mercado Público falla seguido y de formas raras: rechaza con 10500 co
 | Falla | Qué hace el SDK | Qué ves |
 |---|---|---|
 | **10500** "peticiones simultáneas" (llega con HTTP 429, también con consultas seriales) | Reintenta con backoff y duplica la pausa entre consultas a esa API ([ritmo adaptativo](#ritmo-adaptativo-y-10500)) | Eventos `reintento` y `ritmo`. Si se acaban los reintentos, error `simultaneas` |
-| **Cuota de la API agotada** (429 sin código 10500, o un mensaje de cuota o límite) | No reintenta | Error `cuota_agotada` |
+| **429 de v1 sin un mensaje de cuota** | Frena el ritmo, como ante un 10500, incluso si el cuerpo llegó vacío | Error `simultaneas` si falla el reintento |
+| **Cuota de la API agotada** (429 de Compra Ágil sin 10500, o mensaje de cuota diaria) | Detiene los reintentos y marca agotada la cuota local del cliente | Error `cuota_agotada` |
 | **Cuota local agotada** | No manda la consulta | Error `cuota_insuficiente`. Antes, eventos `cuota` al 80%, 95% y 100% |
-| **Timeout** (`timeoutMs`, 30 s) o corte de red | Reintenta. Cuenta como caída para el circuito | Eventos `reintento`; al final, error `red` |
+| **Timeout** (`timeoutMs`, 30 s) o corte de red | Reintenta salvo si se agota el tiempo de una búsqueda de texto de Compra Ágil. Cuenta como caída para el circuito | Error `red` |
 | **5xx** | Reintenta. Cuenta como caída | Error `servidor` |
-| **504** (corte del gateway a ~30 s, típico de una consulta amplia) | Reintenta una sola vez. No cuenta para el circuito, para no bloquear consultas que sí responden | Error `servidor` con `status: 504` y un mensaje que sugiere acotar |
+| **504** (corte del gateway a unos 30 s) | Con `q` en Compra Ágil termina en el primer 504. Para las demás consultas permite a lo sumo un reintento. El 504 no suma caídas al circuito | Error `servidor` con `status: 504` |
+| **Listado incompleto o página incorrecta** | Detiene la lectura sin dar por vacío el resultado ni avanzar el cursor de ese lote | Error `respuesta_invalida` |
 | **HTML de mantención** | Con status 5xx, igual que un 5xx. Con 200, no reintenta y cuenta como caída | Error `servidor` o `respuesta_invalida` |
 | **v2 con `success: "ERROR"`** (falla interna, vista con HTTP 500) | Igual que un 5xx; el mensaje de la API queda en el error | Error `servidor` |
 | **Error v1 con HTTP 200** (`{Codigo, Mensaje}`) | Lo clasifica por código y mensaje, no por status | `ticket_invalido`, `cuota_agotada` o `parametros` |
@@ -38,7 +40,8 @@ La API rechaza con 10500 aunque las consultas vayan estrictamente de a una. Medi
 
 Por eso el SDK:
 
-- **Manda todo por una cola serial.** Nunca hay dos consultas en vuelo, aunque llames en paralelo.
+- **Comparte los GET idénticos pendientes en el mismo cliente.** Los lectores comparten la petición y sus reintentos. Cada lector recibe su propia copia. Al terminar, se descarta la entrada.
+- **Reserva un solo turno de red por cliente**, hasta terminar de leer el cuerpo. Cuando una API espera por ritmo o reintento, la otra puede aprovechar el turno. El orden se conserva dentro de cada API.
 - **Deja `intervaloMs` (1000) entre el inicio de una consulta y el de la siguiente a la misma API.** v1 y v2 llevan cada una su ritmo.
 - **Ajusta la pausa sola (AIMD).** Ante cada 10500, la pausa de esa API se multiplica por `factor` (2) hasta `maximoMs` (8000). Después de `exitos` (20) consultas seguidas sin 10500, baja `pasoMs` (250 ms) hasta volver a `intervaloMs`. Cada cambio emite un evento `ritmo` y la pausa actual sale en `mp.salud().v1.intervaloMs`.
 - **Reintenta hasta `reintentos` (4) veces** con backoff exponencial y jitter: con `esperaBaseMs` de 1000, las esperas son de 1, 2, 4 y 8 s, cada una al azar entre la mitad y el total.
@@ -54,6 +57,10 @@ const mp = new MercadoPublico({
 ```
 
 Con `intervaloMs: 0` no hay pausa ni ritmo adaptativo. Los valores por defecto están exportados: `RITMO`, `CIRCUITO`, `PRESUPUESTO_REINTENTOS` y `UMBRALES_CUOTA`.
+
+## Pausas solicitadas por la API
+
+El SDK lee `Retry-After` en segundos o como fecha HTTP. Aplica la mayor de las esperas pendientes por ritmo, reintento y servidor. Si el servidor pide más de `timeoutMs`, la llamada falla de inmediato e informa el plazo en `error.reintentarEnMs`. Mientras la pausa restante supere ese límite, las nuevas consultas a esa API fallan localmente sin gastar cuota. Cuando quepa dentro del límite, esperan lo que falte. Un error de cuota diaria siempre detiene los reintentos.
 
 ## Presupuesto de reintentos
 
@@ -104,7 +111,8 @@ try {
 
 - Rechaza con `cancelada` apenas se dispara el signal: con la consulta en vuelo, en la pausa del ritmo, en el backoff o esperando turno en la cola.
 - Una consulta que ya salió cuenta en la cuota. Las que esperaban turno no gastan nada.
-- No corta la conversión de montos que viene después de un `porCodigo` (cada descarga del conversor tiene su propio timeout de 10 s).
+- Si hay otros lectores del mismo pedido, cancelar solo retira a ese lector. Al cancelar el último se interrumpe la petición o la espera.
+- Cancelar durante la conversión de montos deja de esperar el resultado. La descarga de paridades puede seguir para otros documentos y tiene su propio plazo.
 - `sync.planificar` rechaza con `cancelada`. `sync.ejecutar` no rechaza: guarda lo hecho y devuelve `detenido: "cancelado"`.
 
 ## Sync
@@ -145,7 +153,8 @@ Con el cliente, llegan a `alEvento` como `{ tipo: "aviso", aviso, origen, ruta, 
 
 | `tipo` | Cuándo | Campos |
 |---|---|---|
-| `consulta` | Terminó una consulta a la API, bien o mal | `fuente`, `url` (nunca con el ticket), `status` (`null` si no hubo respuesta), `ms`, `intento` |
+| `consulta` | Terminó un intento HTTP. `ms` mide la petición y la lectura del cuerpo. `esperaMs` mide la cola y las pausas previas al intento | `fuente`, `url` (sin ticket), `status` (`null` si no hubo respuesta), `ms`, `esperaMs`, `intento` |
+| `compartida` | Otro lector se sumó al mismo GET pendiente. Este evento no incrementa la cuota | `fuente`, `url` (sin ticket) |
 | `reintento` | Se va a reintentar | `fuente`, `motivo` (el `tipo` del error), `intento`, `esperaMs` |
 | `ritmo` | Cambió la pausa entre consultas | `fuente`, `intervaloMs` |
 | `circuito` | Un circuito cambió de estado | `fuente`, `estado`, `fallas` |

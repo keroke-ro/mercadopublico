@@ -1,6 +1,14 @@
 # Notas API Mercado Público / ChileCompra
 
-Investigado el 2026-10-13 **sin ticket**: no se hizo ninguna llamada a v1 ni a v2. Todo JSON de v1/v2 que aparece aquí está reconstruido desde la documentación, salvo que se indique otra cosa.
+La revisión inicial del 2026-10-13 fue documental. Los ejemplos JSON de v1 y v2 son reconstrucciones salvo donde se indica lo contrario.
+
+## Verificación con ticket del 2026-12-15
+
+- [ChileCompra](https://www.chilecompra.cl/api/) indica 10.000 solicitudes diarias por ticket y recomienda la franja de 22:00 a 07:00 para extracciones masivas. La [guía de Compra Ágil](https://www.chilecompra.cl/wp-content/uploads/2026/05/Documentacion_API_Compra_Agil.pdf) describe el ticket en el encabezado, los filtros de cambio, la paginación y el límite de 50 elementos por página.
+- Una lectura de licitaciones activas de v1 devolvió `Cache-Control: no-cache, no-store`. Seis lectores en el mismo cliente recibieron cada uno 3.804 filas con una sola petición. El transporte del SDK comparte las solicitudes en curso y descarta el resultado al terminar.
+- Una página de Compra Ágil con región 13, estado publicada y fecha de publicación desde hoy respondió en unos 3 s. Varias búsquedas con `q=papel` llegaron a HTTP 504 tras unos 30 s, incluso acotando la fecha o cambiando el orden. Son observaciones de esa sesión, sin garantía sobre otros días, filtros o tiempos del servicio.
+- Una consulta sin resultados de v1 devolvió `Cantidad: 0` y `Listado: []`. La primera página vacía de Compra Ágil informó `numero_pagina: 1` y cero en `total_paginas`, `total_resultados` y `tamano_pagina`, aunque se pidieron 10 filas.
+- La prueba de contrato comparó los listados y detalles de ambos servicios y los compradores de v1 con los fixtures. No detectó diferencias de estructura. El tratamiento de `Retry-After` y los casos de agotamiento de cuota se probaron con respuestas simuladas.
 
 ## Fuentes (claves usadas en el texto)
 

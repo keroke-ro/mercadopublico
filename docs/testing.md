@@ -12,6 +12,7 @@ Casi todo se prueba sin llamar a la API: con fixtures, un `fetch` falso y un rel
 | Typecheck | `npm run typecheck` | sí | job `test` | — | 0 |
 | Tests de tipos | `npm run test:tipos` | sí | job `calidad` | — | 0 |
 | Cobertura con umbrales | `npm run cobertura` | sí | job `calidad` | — | 0 |
+| Rendimiento con red simulada | `npm run rendimiento` | sí | — | — | 0 |
 | Paquete | `npm run paquete` | sí | jobs `calidad` (Node) y `runtimes` (Bun y Deno) | — | 0 |
 | Mutación | `npm run mutacion` | lento, opcional | — | lunes 07:00 UTC (`mutacion.yml`) | 0 |
 | Contrato | `npm run contrato` | con tu ticket | — | todas las noches, 06:00 UTC (`contrato.yml`) | 13; peor caso 39, tope 50 |
@@ -124,6 +125,12 @@ En el CI, `calidad` lo corre con Node y `runtimes` con Bun y con Deno.
 
 Son lo medido el 2026-10-13 (88,5 / 83,6 / 88,3 / 91,5) menos unos 3 puntos. Si la cobertura sube, sube los umbrales en `vitest.config.ts`.
 
+## Rendimiento
+
+`npm run rendimiento` construye el paquete y ejecuta `scripts/rendimiento.mjs` con fixtures locales. Simula 30 ms por petición y un intervalo de 100 ms por API para comparar el costo de llamadas simultáneas, la alternancia entre versiones, las búsquedas MCP repetidas y el sync de tres días con los mismos tres códigos activos. Verifica la cuota contra las llamadas efectivas a `fetch`.
+
+La tabla muestra medianas de cinco ejecuciones después de una de calentamiento. Las filas de procesamiento local usan once mediciones sin demora de red, con fechas repetidas y la caché de fechas ya caliente. Los tiempos dependen del equipo. Para observar la latencia del servicio real usa el smoke y separa `consulta.ms` de `consulta.esperaMs` en el cliente.
+
 ## Mutación
 
 `npm run mutacion` corre [Stryker](https://stryker-mutator.io/) sobre lo que más cuesta si falla en silencio: `src/http.ts`, `src/sync.ts`, `src/personales.ts`, `src/monto.ts`, `src/fecha.ts` y `src/util.ts`. Un mutante que sobrevive es un cambio al código que ningún test nota.
@@ -145,13 +152,13 @@ Compara la forma de las respuestas reales con los fixtures y abre un issue si al
 
 `scripts/smoke.ts` usa el paquete ya construido (`dist/`) de punta a punta contra la API real:
 
-1. Licitaciones activas y 2 detalles.
+1. Dos lectores simultáneos del listado de licitaciones activas, con una sola petición compartida, y 2 detalles.
 2. Órdenes de compra de ayer y 1 detalle.
-3. Página 1 de Compra Ágil.
+3. Página 1 de Compra Ágil con 10 elementos y publicaciones desde ayer.
 4. Sync de las OC del último domingo, sin detalle, a un `storeArchivo` temporal.
 5. `conversorPorDefecto` con UF y dólar de un día hábil.
 
-Crea el cliente con `limiteDiario: 30`, así que no puede pasar de 30 consultas. Imprime un resumen en markdown y sale con 1 solo ante una falla real. La v2 caída, la red, los reintentos agotados, `circuito_abierto` o `cuota_agotada` quedan como "degradado".
+Limita la ejecución a 30 consultas o al saldo local disponible si es menor. Registra los intentos en el archivo de cuota de la CLI. El informe indica las consultas y los milisegundos por paso. Una falla real produce código de salida 1. La red, los reintentos agotados, `circuito_abierto` o `cuota_agotada` se informan como degradación.
 
 ```sh
 npm run build

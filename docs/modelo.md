@@ -125,7 +125,9 @@ Un `Conversor` es `(moneda, dia) => Promise<Paridad | null>`, con `Paridad = { v
 | `cadenaPorDefecto({ alEvento?, circuitos? })` | mindicador.cl, si no el Banco Central y si no la paridad de ChileCompra. Es la que usa `MercadoPublico` cuando no le pasas `conversor`, con su `alEvento` y sus circuitos (por eso salen en `mp.salud()`). |
 | `conversorPorDefecto` | `cadenaPorDefecto()` ya armada, con circuitos propios y sin eventos. Para usar fuera del cliente. |
 
-Los tres conversores aceptan `OpcionesConversor`: `fetch`, `timeoutMs` (10000 por descarga), `url`, `alEvento` y `circuito`.
+Por separado, los tres conversores aceptan `fetch`, `timeoutMs` (10.000 ms por descarga), `url`, `alEvento` y `circuito`. La cadena por defecto espera hasta 2.500 ms por descarga de mindicador.cl antes de pasar al Banco Central. Las otras fuentes conservan los 10.000 ms.
+
+`convertirMontos` consulta una vez por moneda y día dentro del documento, aunque se repita entre el monto principal, los ítems y las cotizaciones. Las monedas distintas se resuelven en paralelo. Esto también vale para un conversor propio.
 
 Cómo se degradan:
 

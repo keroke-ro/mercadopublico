@@ -15,7 +15,7 @@ Comandos:
   licitaciones                        Activas, o filtradas con --dia --estado --organismo --proveedor
   oc <codigo>                         Detalle de una orden de compra
   ordenes                             Del día, o filtradas con --dia --estado --organismo --proveedor
-  compra-agil [<codigo>]              Detalle, o listado con --region 13,5 --estado publicada --q texto --desde ISO --max N (100)
+  compra-agil [<codigo>]              Detalle, o listado con --region 13,5 --estado publicada --q texto --desde ISO --hasta ISO --max N (100)
   proveedor <rut>                     Código de empresa de un proveedor
   compradores                         Todos los organismos compradores
   ocds <archivo|url|año> [--max N]    Lee OCDS (.jsonl o .jsonl.gz); no pide ticket
@@ -53,6 +53,7 @@ npx mercadopublico ordenes                                       # todas las de 
 
 # Compra Ágil (1 consulta por página de hasta 50)
 npx mercadopublico compra-agil --region 13,5 --estado publicada --q papel --max 50
+npx mercadopublico compra-agil --region 13 --desde 2026-10-01 --hasta 2026-10-03 --max 10
 npx mercadopublico compra-agil 1057539-228-COT26
 
 # Empresas
@@ -78,7 +79,7 @@ npx mercadopublico cuota
 
 - **Datos personales:** se ocultan en toda salida que sea un proceso, salvo `--incluir-personales`.
 - **Formato:** tabla si la salida es una terminal y JSON si no (por ejemplo, con `| jq`). La tabla y el CSV de procesos muestran tipo, código, nombre, estado, organismo, región, publicación, cierre y monto.
-- **Fechas:** `--dia`, `--desde` y `--hasta` van en `AAAA-MM-DD`. En `compra-agil`, `--desde` es la fecha de publicación y acepta ISO; sin `--region`, `--estado`, `--q` ni `--desde` lista lo publicado hoy (la API no acepta un listado sin filtros). `--organismo` y `--proveedor` sin `--dia` usan hoy.
+- **Fechas.** Usa `AAAA-MM-DD` en `--dia`, `--desde` y `--hasta`. En `compra-agil`, los dos extremos filtran por publicación y aceptan una hora ISO. Un día sin hora en `--hasta` incluye hasta las 23:59:59 de Santiago. Sin filtros se lista lo publicado hoy. `--organismo` y `--proveedor` sin `--dia` usan hoy.
 - **Cuota:** la CLI guarda las consultas del día en `~/.mercadopublico/cuota.json` (o en `$MERCADOPUBLICO_HOME`) y la retoma en la siguiente llamada. `cuota` la muestra sin gastar nada. Al terminar, cada proceso suma lo que gastó a lo que diga el archivo en ese momento, así que dos CLI a la vez (o la CLI y `npm run contrato`) no se pisan la cuenta.
 - **sync:** imprime el plan y el avance en stderr y el resultado en stdout. La línea del plan muestra las consultas previstas, las ya gastadas, el margen por reintentos y lo que queda hoy:
 
