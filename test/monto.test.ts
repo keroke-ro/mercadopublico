@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CompraAgil, Licitacion, Monto } from "../src/modelo.js";
 import {
   type Conversor,
+  cadenaPorDefecto,
   conversorBancoCentral,
   conversorEncadenado,
   conversorMindicador,
@@ -172,6 +173,32 @@ describe("conversorParidadChileCompra", () => {
 });
 
 describe("conversorEncadenado", () => {
+  it.each(["conectar", "leer"])("usa el respaldo si la descarga ignora la señal al %s", async (fase) => {
+    const lento = conversorMindicador({
+      timeoutMs: 20,
+      fetch: async () => {
+        if (fase === "conectar") return new Promise(() => {});
+        const r = new Response();
+        r.text = () => new Promise(() => {});
+        return r;
+      },
+    });
+    const respaldo: Conversor = async (_, dia) => ({ fechaValor: dia, valor: 900, fuente: "respaldo" });
+    await expect(conversorEncadenado(lento, respaldo)("USD", "2026-10-12")).resolves.toMatchObject({ fuente: "respaldo" });
+  });
+
+  it("la cadena por defecto da 2,5 s a mindicador y deja 10 s para cada respaldo", async () => {
+    const tiempos = vi.spyOn(AbortSignal, "timeout");
+    vi.stubGlobal("fetch", async () => new Response("", { status: 500 }));
+    try {
+      await cadenaPorDefecto()("USD", "2026-10-13");
+      expect(tiempos.mock.calls.map(([ms]) => ms)).toEqual([2500, 10_000, 10_000]);
+    } finally {
+      tiempos.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("gana el primero que responda; los errores cuentan como null", async () => {
     const vistos: string[] = [];
     const roto: Conversor = async () => {
@@ -210,6 +237,34 @@ describe("convertirMontos", () => {
     const c: Conversor = async (m, dia) => (dias.push(`${m} ${dia}`), m === "EUR" ? null : { valor: 40000.4, fechaValor: "2026-10-09", fuente: "f" });
     return { c, dias };
   };
+
+  it("inicia las monedas en paralelo y solo consulta una vez cada paridad, incluso si falla", async () => {
+    const entrada: CompraAgil = {
+      ...base, tipo: "compra_agil", ordenCompra: null,
+      fechas: { publicacion: "2026-10-12T11:00:00-03:00", creacion: null, cierre: null, adjudicacion: null, ultimoCambio: null },
+      monto: sin(3, "USD"),
+      items: [item(sin(1, "USD"), sin(2, "USD")), item(sin(1, "EUR"), sin(2, "EUR"))],
+      cotizaciones: [{ proveedor: null, monto: sin(1, "UTM"), seleccionada: false, productos: [{ codigoProducto: 1, nombre: null, cantidad: 1, precioUnitario: sin(2, "USD") }] }],
+    };
+    let continuar!: () => void;
+    const pendiente = new Promise<void>((r) => { continuar = r; });
+    const consultas: string[] = [];
+    const resultado = convertirMontos(entrada, async (moneda, dia) => {
+      consultas.push(moneda);
+      if (moneda === "EUR") throw new Error("sin datos");
+      await pendiente;
+      return { valor: 900, fechaValor: dia, fuente: "prueba" };
+    });
+    await Promise.resolve();
+    expect(consultas.sort()).toEqual(["EUR", "USD", "UTM"]);
+    continuar();
+    const p = await resultado;
+    expect(p.monto?.clp).toBe(2700);
+    expect(p.items[0]!.total?.clp).toBe(1800);
+    expect(p.items[1]!.total?.clp).toBeNull();
+    expect(p.cotizaciones[0]!.productos[0]!.precioUnitario?.clp).toBe(1800);
+    expect(consultas).toHaveLength(3);
+  });
 
   it("usa el día del documento en Santiago, redondea a pesos, no toca CLP y no muta la entrada", async () => {
     const lic: Licitacion = {

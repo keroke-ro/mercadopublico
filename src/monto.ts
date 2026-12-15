@@ -2,7 +2,7 @@
 import { MercadoPublicoError } from "./errores.js";
 import { emitir, type AlEvento, type Fuente } from "./eventos.js";
 import { diaSantiago, sumarDias } from "./fecha.js";
-import { Circuito } from "./http.js";
+import { cancelable, Circuito } from "./http.js";
 import type { Moneda, Monto, Proceso } from "./modelo.js";
 import { moneda as aMoneda, num } from "./util.js";
 
@@ -40,11 +40,12 @@ async function descargar<T = string>(
 ): Promise<{ texto: T; cookie: string } | null> {
   o.circuito.exigir();
   try {
-    const res = await (o.fetch ?? fetch)(url, { ...init, signal: AbortSignal.timeout(o.timeoutMs ?? 10_000) });
+    const signal = AbortSignal.timeout(o.timeoutMs ?? 10_000);
+    const res = await cancelable((o.fetch ?? fetch)(url, { ...init, signal }), signal);
     if (res.status >= 500) return (o.circuito.falla(), null);
     if (!res.ok) return (o.circuito.exito(), null);
     const cookie = (res.headers.getSetCookie?.() ?? []).map((c) => c.split(";")[0]).join("; ");
-    const texto = leer(await res.text());
+    const texto = leer(await cancelable(res.text(), signal));
     o.circuito.exito();
     return { texto, cookie };
   } catch {
@@ -277,13 +278,13 @@ export function conversorEncadenado(...conversores: Conversor[]): Conversor {
 }
 
 /**
- * mindicador.cl (diario); si no responde, el Banco Central (diario); y si tampoco, el promedio mensual de ChileCompra.
+ * mindicador.cl (diario, hasta 2,5 s por descarga), el Banco Central (diario) y el promedio mensual de ChileCompra.
  * `circuitos` son los de `Transporte.circuitos` si se quieren ver en `salud()`.
  */
 export function cadenaPorDefecto(o: { alEvento?: AlEvento; circuitos?: Partial<Record<Fuente, Circuito>> } = {}): Conversor {
   const c = o.circuitos ?? {};
   return conversorEncadenado(
-    conversorMindicador({ alEvento: o.alEvento, circuito: c.mindicador }),
+    conversorMindicador({ timeoutMs: 2500, alEvento: o.alEvento, circuito: c.mindicador }),
     conversorBancoCentral({ alEvento: o.alEvento, circuito: c.bcentral }),
     conversorParidadChileCompra({ alEvento: o.alEvento, circuito: c.paridad }),
   );
@@ -296,32 +297,41 @@ export const conversorPorDefecto: Conversor = cadenaPorDefecto();
  * documento en Santiago (publicación o, si no hay, creación). Lo que no se pueda convertir queda con `clp` null.
  */
 export async function convertirMontos<T extends Proceso>(p: T, conversor: Conversor): Promise<T> {
-  const t = Date.parse(p.fechas.publicacion ?? p.fechas.creacion ?? "");
-  const dia = Number.isNaN(t) ? null : diaSantiago(new Date(t));
-  const conv = async (m: Monto | null): Promise<Monto | null> => {
-    if (!m || m.moneda === "CLP" || m.clp !== null || !dia) return m;
-    let r: Paridad | null = null;
-    try {
-      r = await conversor(m.moneda, dia);
-    } catch {
-      // queda sin convertir
-    }
-    return r ? { ...m, clp: Math.round(m.valor * r.valor), fechaValor: r.fechaValor, fuente: r.fuente } : m;
+  // Un solo día por documento. Agrupar las copias evita crear promesas por cada ítem.
+  const pendientes = new Map<Exclude<Moneda, "CLP">, Monto[]>();
+  const preparar = (m: Monto | null) => {
+    if (!m || m.moneda === "CLP" || m.clp !== null) return m;
+    const copia = { ...m };
+    const grupo = pendientes.get(m.moneda);
+    if (grupo) grupo.push(copia);
+    else pendientes.set(m.moneda, [copia]);
+    return copia;
   };
-  const items = await Promise.all(
-    p.items.map(async (it) => ({ ...it, precioUnitario: await conv(it.precioUnitario), total: await conv(it.total) })),
-  );
-  const extra =
-    p.tipo === "compra_agil"
-      ? {
-          cotizaciones: await Promise.all(
-            p.cotizaciones.map(async (c) => ({
-              ...c,
-              monto: await conv(c.monto),
-              productos: await Promise.all(c.productos.map(async (x) => ({ ...x, precioUnitario: await conv(x.precioUnitario) }))),
-            })),
-          ),
-        }
-      : {};
-  return { ...p, monto: await conv(p.monto), items, ...extra };
+  const monto = preparar(p.monto);
+  const items = p.items.map((it) => ({ ...it, precioUnitario: preparar(it.precioUnitario), total: preparar(it.total) }));
+  const cotizaciones = p.tipo === "compra_agil" ? p.cotizaciones.map((c) => ({
+    ...c,
+    monto: preparar(c.monto),
+    productos: c.productos.map((x) => ({ ...x, precioUnitario: preparar(x.precioUnitario) })),
+  })) : undefined;
+  const copia = { ...p, monto, items, ...(cotizaciones && { cotizaciones }) };
+  if (!pendientes.size) return copia;
+  const t = Date.parse(p.fechas.publicacion ?? p.fechas.creacion ?? "");
+  if (Number.isNaN(t)) return copia;
+  const dia = diaSantiago(new Date(t));
+  await Promise.all(Array.from(pendientes, async ([moneda, montos]) => {
+    let r: Paridad | null;
+    try {
+      r = await conversor(moneda, dia);
+    } catch {
+      return; // una moneda sin paridad no afecta a las demás
+    }
+    if (!r) return;
+    for (const m of montos) {
+      m.clp = Math.round(m.valor * r.valor);
+      m.fechaValor = r.fechaValor;
+      m.fuente = r.fuente;
+    }
+  }));
+  return copia;
 }

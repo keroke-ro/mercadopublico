@@ -1,6 +1,6 @@
 // Sync incremental (PRD §3.3) con planificación de cuota (§3.2). Firmas estables: se pueden agregar campos, no quitar.
-import { MercadoPublicoError } from "./errores.js";
-import { sumarDias } from "./fecha.js";
+import { exigirDia, MercadoPublicoError } from "./errores.js";
+import { desdeHoraSantiago, sumarDias } from "./fecha.js";
 import type { MercadoPublico } from "./index.js";
 import type { Proceso } from "./modelo.js";
 import type { Store } from "./store.js";
@@ -121,6 +121,18 @@ async function leerPendientes(store: Store, f: FuenteSync): Promise<Record<strin
 
 const filtrosCA = (cambioDesde: string, hasta: string) => ({ cambioDesde, cambioHasta: sumarDias(hasta, 1) });
 
+/** Costo de los listados antes de pedirlos. MCP y el plan usan los mismos límites y cursores. */
+export function rangoListado(f: FuenteSync, cursor: string | undefined, desde: string, hasta: string) {
+  if (f === "compra_agil") {
+    const cubierto = cursor && desdeHoraSantiago(cursor) >= desdeHoraSantiago(sumarDias(hasta, 1));
+    return { inicio: cursor ?? desde, consultas: cubierto ? 0 : 1 };
+  }
+  const inicio = cursor && cursor >= desde ? sumarDias(cursor, 1) : desde;
+  // Ambos extremos son días de calendario sin hora. Calcular el tamaño antes de materializar el rango.
+  const consultas = Math.max(0, (Date.parse(hasta) - Date.parse(inicio)) / 86_400_000 + 1);
+  return { inicio, consultas };
+}
+
 export class Sync {
   constructor(private readonly mp: MercadoPublico) {}
 
@@ -132,30 +144,36 @@ export class Sync {
   async planificar(opciones: OpcionesSync & { signal?: AbortSignal }): Promise<PlanSync> {
     const dia = this.hoy();
     const { signal, ...op } = opciones;
-    const { store, desde, hasta = dia, fuentes = ["licitaciones", "ordenes", "compra_agil"], detalle = true, refrescar = false, tasaRechazo = TASA_RECHAZO } = op;
+    const { store, desde, hasta = dia, detalle = true, refrescar = false, tasaRechazo = TASA_RECHAZO } = op;
+    const fuentes = new Set<FuenteSync>(op.fuentes ?? ["licitaciones", "ordenes", "compra_agil"]);
+    exigirDia(desde, "desde");
+    exigirDia(hasta, "hasta");
+    if (desde > hasta) throw new MercadoPublicoError("parametros", "`desde` no puede ser posterior a `hasta`");
     if (!(tasaRechazo >= 0 && tasaRechazo < 1)) throw new MercadoPublicoError("parametros", `tasaRechazo debe estar en [0, 1): ${tasaRechazo}`);
     const cuota = this.mp.cuota;
-    const antes = cuota.usadas;
-    const dias = new Map<FuenteSync, string[]>();
+    const antes = cuota.intentos;
+    const rangos = new Map<FuenteSync, ReturnType<typeof rangoListado>>();
+    let listadas = 0;
     for (const f of fuentes) {
-      if (f === "compra_agil") continue;
-      const c = await store.cursor(f);
-      const lista: string[] = [];
-      for (let d = c && c >= desde ? sumarDias(c, 1) : desde; d <= hasta; d = sumarDias(d, 1)) lista.push(d);
-      dias.set(f, lista);
+      const rango = rangoListado(f, await store.cursor(f), desde, hasta);
+      listadas += rango.consultas;
+      rangos.set(f, rango);
     }
     // Los listados se gastan aquí mismo: si ni eso cabe, falla antes de pedir nada.
-    const listadas = [...dias.values()].flat().length + (fuentes.includes("compra_agil") ? 1 : 0);
     cuota.exigir(listadas, "planificar el sync");
 
     const listados: ListadoSync[] = [];
     const desglose: PlanSync["desglose"] = [];
-    for (const f of fuentes) {
+    for (const [f, { inicio, consultas: n }] of rangos) {
       const pend = detalle ? Object.keys(await leerPendientes(store, f)) : [];
       if (pend.length) listados.push({ fuente: f, desde: dia, items: [], paginas: 0, pendientes: pend });
       const notaPend = pend.length ? ` + ${pend.length} pendientes de vueltas anteriores` : "";
       if (f === "compra_agil") {
-        const cambioDesde = (await store.cursor(f)) ?? desde;
+        if (!n) {
+          desglose.push({ fuente: f, consultas: pend.length, nota: `El cursor ya cubre hasta ${hasta}${notaPend}` });
+          continue;
+        }
+        const cambioDesde = inicio;
         const p = await this.mp.compraAgil.pagina(filtrosCA(cambioDesde, hasta), 1, { signal });
         listados.push({ fuente: f, desde: cambioDesde, items: p.items, paginas: p.totalPaginas });
         const det = detalle ? ` + hasta ${p.totalResultados} detalles (se saltan los sin cambios y los cerrados)` : "";
@@ -164,12 +182,18 @@ export class Sync {
       }
       let pedir = 0;
       let omitidos = 0;
-      const ds = dias.get(f)!;
       const listados0 = new Set<string>(pend);
-      for (const d of ds) {
+      for (let i = 0; i < n; i++) {
+        const d = sumarDias(inicio, i);
         const items: Proceso[] = await (f === "licitaciones" ? this.mp.licitaciones : this.mp.ordenes).delDia(d, { signal });
         listados.push({ fuente: f, desde: d, items, paginas: 1 });
-        for (const it of items) (listados0.add(it.codigo), necesita(await store.obtener(it.codigo), it, detalle) ? pedir++ : omitidos++);
+        for (const it of items) {
+          // La v1 entrega el detalle actual por código, aunque aparezca en varios días de movimiento.
+          if (detalle && listados0.has(it.codigo)) continue;
+          listados0.add(it.codigo);
+          if (necesita(await store.obtener(it.codigo), it, detalle)) pedir++;
+          else omitidos++;
+        }
       }
       const abiertos: Proceso[] = [];
       if (detalle && refrescar) {
@@ -180,16 +204,16 @@ export class Sync {
         }
         if (abiertos.length) listados.push({ fuente: f, desde: dia, items: abiertos, paginas: 0, refresco: true });
       }
-      const rango = ds.length ? `${ds[0]} a ${ds.at(-1)}` : "sin días nuevos";
+      const rango = n ? `${inicio} a ${hasta}` : "sin días nuevos";
       const que = f === "licitaciones" ? "cerradas" : "creadas";
       desglose.push({
         fuente: f,
-        consultas: ds.length + (detalle ? pedir : 0) + abiertos.length + pend.length,
-        nota: `exacto: ${ds.length} días (${rango}) + ${detalle ? pedir : 0} detalles${notaPend} + ${abiertos.length} abiertas ${que} en los últimos ${REFRESCO_DIAS} días a refrescar; ${omitidos} ya guardados se omiten`,
+        consultas: n + (detalle ? pedir : 0) + abiertos.length + pend.length,
+        nota: `exacto: ${n} días (${rango}) + ${detalle ? pedir : 0} detalles${notaPend} + ${abiertos.length} abiertas ${que} en los últimos ${REFRESCO_DIAS} días a refrescar; ${omitidos} ya guardados se omiten`,
       });
     }
     const consultas = desglose.reduce((a, d) => a + d.consultas, 0);
-    const gastadas = cuota.usadas - antes;
+    const gastadas = cuota.intentos - antes;
     const margenReintentos = Math.ceil(((consultas - listadas) * tasaRechazo) / (1 - tasaRechazo));
     const cabeHoy = consultas - listadas + margenReintentos <= cuota.restante;
     return { opciones: op, consultas, gastadas, desglose, cabeHoy, restante: cuota.restante, listados, dia, hasta, listadas, margenReintentos };
@@ -209,20 +233,21 @@ export class Sync {
     const { detalle = true } = plan.opciones;
     const cuota = this.mp.cuota;
     cuota.exigir(plan.consultas - plan.listadas + (plan.margenReintentos ?? 0), "el sync");
-    const antes = cuota.usadas;
+    const antes = cuota.intentos;
     const r: ResultadoSync = { consultas: 0, nuevos: 0, actualizados: 0, omitidos: 0, errores: [] };
     /** ¿Hay que parar ya? Anota por qué. */
-    const parar = () => {
+    const parar = (requiereRed = true) => {
       if (signal?.aborted) r.detenido = "cancelado";
-      else if (cuota.restante < 1) r.detenido = `se acabó la cuota del día (se reinicia ${cuota.reinicia}); lo hecho quedó guardado`;
+      else if (requiereRed && cuota.restante < 1) r.detenido = `se acabó la cuota del día (se reinicia ${cuota.reinicia}); lo hecho quedó guardado`;
       return !!r.detenido;
     };
 
     let actual: FuenteSync | undefined;
+    const vistos = new Set<string>();
     let base = 0;
     let inicio = 0;
     const avanzar = () =>
-      o.alAvanzar?.({ fuente: actual!, hechas: base + cuota.usadas - inicio, total: plan.desglose.find((d) => d.fuente === actual)?.consultas ?? 0 });
+      o.alAvanzar?.({ fuente: actual!, hechas: base + cuota.intentos - inicio, total: plan.desglose.find((d) => d.fuente === actual)?.consultas ?? 0 });
 
     // Pendientes de la fuente actual. Se escriben antes de mover su cursor (para no saltarse un día con fallas) y
     // después de guardar los datos de los que salieron (para no perder uno que salió pero no alcanzó a guardarse).
@@ -232,7 +257,7 @@ export class Sync {
       if (sucio) await store.fijarCursor(clavePendientes(actual!), JSON.stringify(pend));
       sucio = false;
     };
-    const fin = async () => (await fijarPendientes(), { ...r, consultas: plan.gastadas + cuota.usadas - antes });
+    const fin = async () => (await fijarPendientes(), { ...r, consultas: plan.gastadas + cuota.intentos - antes });
 
     /** Lo pedido de un lote, y el cursor si el lote terminó. Datos antes que cursor, o los dos juntos. */
     const guardar = async (ps: Proceso[], clave?: FuenteSync, valor?: string) => {
@@ -252,13 +277,17 @@ export class Sync {
       try {
         for (const it of items) {
           const codigo = typeof it === "string" ? it : it.codigo;
+          if (detalle && actual !== "compra_agil") {
+            if (vistos.has(codigo)) continue;
+            vistos.add(codigo);
+          }
           const s = await store.obtener(codigo);
           if (typeof it === "string" ? s && FINALES.has(s.estado) : !necesita(s, it, detalle)) {
             if (typeof it === "string") (delete pend[codigo], (sucio = true));
             r.omitidos++;
             continue;
           }
-          if (detalle && parar()) return undefined;
+          if (parar(detalle)) return undefined;
           try {
             listos.push(detalle ? await this.detalle(actual!, codigo, signal) : (it as Proceso));
             if (s) r.actualizados++;
@@ -291,7 +320,7 @@ export class Sync {
       }
     };
 
-    if (parar()) return fin();
+    if (parar(false)) return fin();
     // Un cursor avanza aunque haya detalles con errores pasajeros (red, 5xx, respuesta inválida): quedan pendientes y
     // se reintentan al principio de las vueltas siguientes, sin re-listar días. Los permanentes (no_encontrado,
     // parametros…) solo se anotan.
@@ -299,9 +328,10 @@ export class Sync {
       if (l.fuente !== actual) {
         if (actual) await fijarPendientes();
         actual = l.fuente;
+        vistos.clear();
         pend = await leerPendientes(store, actual);
         base = plan.listados.filter((x) => x.fuente === actual && !x.refresco && !x.pendientes).length;
-        inicio = cuota.usadas;
+        inicio = cuota.intentos;
       }
       if (l.pendientes) {
         const listos = await lote(l.pendientes);
