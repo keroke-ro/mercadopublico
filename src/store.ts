@@ -56,8 +56,28 @@ const VENCE_LOCK_MS = 10 * 60_000;
 
 type Fs = typeof import("node:fs/promises");
 
+export interface OpcionesStoreArchivo {
+  /**
+   * Tras `cerrar()`, conserva en memoria lo leído durante estos ms: si se vuelve a abrir en ese plazo y el archivo
+   * no cambió (mismo inodo, tamaño y fecha), no se lee ni se parsea de nuevo. El lock se suelta igual al cerrar.
+   * Para procesos que abren y cierran seguido (el servidor MCP en cada búsqueda). Los procesos que entrega un handle
+   * son los mismos objetos del siguiente: no los modifiques. Por defecto 0 (siempre relee).
+   */
+  reusoMs?: number;
+}
+
+/** Lo último que cerró un `storeArchivo` con `reusoMs`, por ruta. `firma` identifica el archivo del que salió `d`. */
+const reuso = new Map<string, { firma: string; d: Datos; vence: ReturnType<typeof setTimeout> }>();
+const firmaDe = async (fs: Fs, ruta: string) => {
+  const s = await fs.stat(ruta).catch(() => undefined);
+  return s && `${s.ino}:${s.size}:${s.mtimeMs}`;
+};
+/** Caracteres de JSON que se juntan antes de cada escritura: acota la memoria sin pagar una llamada al sistema por proceso. */
+const TROZO = 1 << 20;
+
 /**
- * Store en un archivo JSON. Se lee entero al abrir y se reescribe (atómico: tmp + fsync + rename) en cada lote.
+ * Store en un archivo JSON. Se lee entero al abrir y se reescribe (atómico: tmp + fsync + rename, por trozos) en cada
+ * lote que cambie algo.
  * Toma `<ruta>.lock` (pid, host y hora; nunca el ticket) para que dos procesos no escriban el mismo archivo: si otro
  * lo tiene, falla con un mensaje claro. El lock se libera con `cerrar()` o queda abandonado si el proceso muere.
  * Antes de cada rename revisa que el lock siga siendo suyo: si se lo quitaron, falla sin pisar el store del otro.
@@ -65,7 +85,7 @@ type Fs = typeof import("node:fs/promises");
  * ponytail: sirve hasta unas decenas de miles de procesos; más allá, usar un Store con base de datos.
  * Solo Node/Bun/Deno: importa node:fs al abrir.
  */
-export async function storeArchivo(ruta: string): Promise<Store> {
+export async function storeArchivo(ruta: string, opciones: OpcionesStoreArchivo = {}): Promise<Store> {
   const fs = await import("node:fs/promises");
   const { hostname } = await import("node:os");
   const lock = `${ruta}.lock`;
@@ -82,14 +102,24 @@ export async function storeArchivo(ruta: string): Promise<Store> {
   };
 
   let d: Datos;
+  // Con el lock tomado nadie más escribe: la firma dice si lo guardado en memoria sigue siendo el archivo.
+  let firma: string | undefined;
   try {
-    d = await leer(fs, ruta);
+    const previo = reuso.get(ruta);
+    if (previo) {
+      clearTimeout(previo.vence);
+      reuso.delete(ruta);
+    }
+    firma = await firmaDe(fs, ruta);
+    d = previo && previo.firma === firma ? previo.d : await leer(fs, ruta);
   } catch (e) {
     await soltar();
     throw e;
   }
 
   let cerrado = false;
+  /** La memoria tiene algo que el archivo no (una escritura pendiente o fallida). */
+  let sucio = false;
   let cola: Promise<void> = Promise.resolve();
   // Serializadas: dos escrituras a la vez se pisarían el .tmp.
   const escribir = () =>
@@ -97,40 +127,71 @@ export async function storeArchivo(ruta: string): Promise<Store> {
       .catch(() => {})
       .then(async () => {
         if (cerrado) throw new Error(`El store ${ruta} ya se cerró`);
-        const h = await fs.open(tmp, "w");
+        sucio = false; // lo que cambie mientras se escribe lo vuelve a marcar
         try {
-          await h.writeFile(JSON.stringify(d));
-          await h.sync();
-        } finally {
-          await h.close();
+          await volcar();
+        } catch (e) {
+          sucio = true;
+          throw e;
         }
-        // ponytail: queda una ventana de ms entre revisar y renombrar; cerrarla del todo pide un lock del sistema (flock).
-        const dueño = await fs.readFile(lock, "utf8").catch(() => "");
-        if (dueño !== yo) {
-          await fs.rm(tmp, { force: true });
-          throw new Error(`Se perdió el lock de ${ruta} (${lock}: ${dueño || "no existe"}); no se escribe para no pisar el store de otro proceso. Vuelve a abrirlo.`);
-        }
-        await fs.rename(tmp, ruta);
       }));
+  const volcar = async () => {
+    const h = await fs.open(tmp, "w");
+    try {
+      // El mismo texto que JSON.stringify(d), sin armarlo entero en memoria (con 30.000 procesos son ~150 MB).
+      // Los cursores se fijan antes de recorrer: si otro guardado entra a mitad de la escritura, el archivo
+      // nunca queda con un cursor más nuevo que sus datos.
+      const cursores = JSON.stringify(d.cursores);
+      let t = '{"procesos":{';
+      let sep = "";
+      for (const k in d.procesos) {
+        t += `${sep}${JSON.stringify(k)}:${JSON.stringify(d.procesos[k])}`;
+        sep = ",";
+        if (t.length > TROZO) {
+          await h.write(t);
+          t = "";
+        }
+      }
+      await h.write(`${t}},"cursores":${cursores}}`);
+      await h.sync();
+    } finally {
+      await h.close();
+    }
+    // ponytail: queda una ventana de ms entre revisar y renombrar; cerrarla del todo pide un lock del sistema (flock).
+    const dueño = await fs.readFile(lock, "utf8").catch(() => "");
+    if (dueño !== yo) {
+      await fs.rm(tmp, { force: true });
+      throw new Error(`Se perdió el lock de ${ruta} (${lock}: ${dueño || "no existe"}); no se escribe para no pisar el store de otro proceso. Vuelve a abrirlo.`);
+    }
+    await fs.rename(tmp, ruta);
+    firma = await firmaDe(fs, ruta);
+  };
 
   return new (class extends StoreMemoria {
     override async guardar(procesos: Proceso[]) {
-      await super.guardar(procesos);
-      if (procesos.length) await escribir();
+      await this.guardarConCursor(procesos);
     }
     override async fijarCursor(clave: string, valor: string) {
-      await super.fijarCursor(clave, valor);
-      await escribir();
+      await this.guardarConCursor([], clave, valor);
     }
-    async guardarConCursor(procesos: Proceso[], clave: string, valor: string) {
+    async guardarConCursor(procesos: Proceso[], clave?: string, valor?: string) {
+      if (cerrado) throw new Error(`El store ${ruta} ya se cerró`);
+      // Sin procesos y con el cursor donde ya estaba no cambia nada: no se reescribe el archivo entero.
+      if (procesos.length || (clave !== undefined && this.d.cursores[clave] !== valor)) sucio = true;
       await super.guardar(procesos);
-      await super.fijarCursor(clave, valor);
-      await escribir();
+      if (clave !== undefined) await super.fijarCursor(clave, valor!);
+      if (sucio) await escribir();
     }
     async cerrar() {
       if (cerrado) return;
       await cola.catch(() => {});
       cerrado = true;
+      const ms = opciones.reusoMs ?? 0;
+      if (ms > 0 && firma && !sucio) {
+        const vence = setTimeout(() => reuso.delete(ruta), ms);
+        (vence as { unref?: () => void }).unref?.();
+        reuso.set(ruta, { firma, d, vence });
+      }
       await soltar();
     }
   })(d);

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -99,6 +99,69 @@ describe("storeArchivo", () => {
 
     writeFileSync(ruta, "[]"); // JSON válido pero no es un store
     await expect(storeArchivo(ruta)).rejects.toThrow(/dañado/);
+  });
+});
+
+describe("storeArchivo: escrituras y reuso", () => {
+  it("escribe por trozos el mismo JSON que JSON.stringify y no reescribe si nada cambió", async () => {
+    const ruta = join(dir(), "mp.json");
+    const s = await storeArchivo(ruta);
+    const relleno = "ñ".repeat(3000); // 500 procesos de 3 KB: más de un trozo
+    const ps = Array.from({ length: 500 }, (_, i) => ({ ...lic(`${i}-1-LE26`), descripcion: relleno }));
+    await s.guardarConCursor!(ps, "licitaciones", "2026-06-01");
+    expect(readFileSync(ruta, "utf8")).toBe(JSON.stringify({ procesos: Object.fromEntries(ps.map((p) => [p.codigo, p])), cursores: { licitaciones: "2026-06-01" } }));
+
+    const antes = statSync(ruta).ino; // cada escritura es un rename: cambia el inodo
+    await s.fijarCursor("licitaciones", "2026-06-01");
+    await s.guardar([]);
+    await s.guardarConCursor!([], "licitaciones", "2026-06-01");
+    expect(statSync(ruta).ino).toBe(antes);
+    await s.fijarCursor("licitaciones", "2026-06-02");
+    expect(statSync(ruta).ino).not.toBe(antes);
+    expect(JSON.parse(readFileSync(ruta, "utf8")).cursores).toEqual({ licitaciones: "2026-06-02" });
+    await s.cerrar!();
+  });
+
+  it("una escritura fallida se reintenta aunque después no cambie nada", async () => {
+    const ruta = join(dir(), "mp.json");
+    const s = await storeArchivo(ruta);
+    const lock = readFileSync(`${ruta}.lock`, "utf8");
+    writeFileSync(`${ruta}.lock`, "otro");
+    await expect(s.fijarCursor("a", "1")).rejects.toThrow(/perdió el lock/);
+    writeFileSync(`${ruta}.lock`, lock);
+    await s.fijarCursor("a", "1"); // mismo valor, pero el archivo no lo tiene
+    expect(JSON.parse(readFileSync(ruta, "utf8")).cursores).toEqual({ a: "1" });
+    await s.cerrar!();
+  });
+
+  it("con reusoMs reabre sin releer mientras el archivo sea el mismo, y relee si cambió", async () => {
+    const ruta = join(dir(), "mp.json");
+    const abrir = () => storeArchivo(ruta, { reusoMs: 60_000 });
+    let s = await abrir();
+    await s.guardar([lic("A")]);
+    const a = await s.obtener("A");
+    await s.cerrar!();
+    expect(existsSync(`${ruta}.lock`)).toBe(false); // el reuso no retiene el lock
+
+    s = await abrir();
+    expect(await s.obtener("A")).toBe(a); // el mismo objeto: no se parseó de nuevo
+    await s.guardar([lic("B")]);
+    await s.cerrar!();
+
+    // Otro proceso reescribe el archivo: la firma ya no calza y se lee del disco.
+    writeFileSync(ruta, JSON.stringify({ procesos: { C: lic("C") }, cursores: {} }));
+    s = await abrir();
+    expect(await s.obtener("A")).toBeUndefined();
+    expect((await s.obtener("C"))?.codigo).toBe("C");
+    await s.cerrar!();
+
+    // Sin reusoMs siempre relee.
+    const t = await storeArchivo(ruta);
+    const c = await t.obtener("C");
+    await t.cerrar!();
+    const u = await storeArchivo(ruta);
+    expect(await u.obtener("C")).not.toBe(c);
+    await u.cerrar!();
   });
 });
 
