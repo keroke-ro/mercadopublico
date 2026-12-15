@@ -2,7 +2,7 @@
 //   npm run build && MP_TICKET=… node --experimental-strip-types scripts/smoke.ts
 // Presupuesto: ≤ 30 consultas (limiteDiario las corta). Imprime un resumen markdown. Sale con 1 solo si algo
 // se rompió de verdad; la v2 caída, la red o los reintentos agotados quedan como "degradado".
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -23,15 +23,27 @@ if (!ticket) {
 }
 
 type Estado = "ok" | "aviso" | "degradado" | "falla";
-const filas: { paso: string; estado: Estado; nota: string; consultas: number }[] = [];
-const mp = new MercadoPublico({ ticket, limiteDiario: PRESUPUESTO });
+const filas: { paso: string; estado: Estado; nota: string; consultas: number; ms: number }[] = [];
+const archivo = await sdk.cuotaArchivo(join(process.env.MERCADOPUBLICO_HOME ?? join(homedir(), ".mercadopublico"), "cuota.json"));
+const restante = new sdk.Cuota(undefined, archivo.estado).restante;
+let usadas = 0;
+let compartidas = 0;
+const mp = new MercadoPublico({
+  ticket, limiteDiario: Math.min(PRESUPUESTO, restante),
+  alEvento(e) {
+    archivo.alEvento(e);
+    if (e.tipo === "consulta") usadas++;
+    if (e.tipo === "compartida") compartidas++;
+  },
+});
 
 /** Errores que no son culpa del SDK: la API o la red fallando, o la cuota gastada por otro lado. */
 const degradacion = (e: unknown) =>
-  e instanceof MercadoPublicoError && (e.reintentable || ["circuito_abierto", "cuota_agotada"].includes(e.tipo));
+  e instanceof MercadoPublicoError && (e.reintentable || ["circuito_abierto", "cuota_agotada", "cuota_insuficiente"].includes(e.tipo));
 
 async function paso(nombre: string, f: () => Promise<string | { aviso: string }>) {
-  const antes = mp.cuota.usadas;
+  const antes = usadas;
+  const inicio = performance.now();
   let estado: Estado = "ok";
   let nota: string;
   try {
@@ -42,7 +54,7 @@ async function paso(nombre: string, f: () => Promise<string | { aviso: string }>
     estado = degradacion(e) ? "degradado" : "falla";
     nota = e instanceof MercadoPublicoError ? `${e.tipo}: ${e.message}` : String((e as Error)?.stack ?? e);
   }
-  filas.push({ paso: nombre, estado, nota: nota.replace(/\s*\n\s*/g, " ").replaceAll("|", "\\|"), consultas: mp.cuota.usadas - antes });
+  filas.push({ paso: nombre, estado, nota: nota.replace(/\s*\n\s*/g, " ").replaceAll("|", "\\|"), consultas: usadas - antes, ms: Math.round(performance.now() - inicio) });
 }
 
 function afirmar(c: unknown, m: string): asserts c {
@@ -60,7 +72,8 @@ while ([0, 6].includes(new Date(t).getUTCDay())) t -= DIA;
 const habil = diaSantiago(new Date(t));
 
 await paso("v1 licitaciones activas + 2 detalles", async () => {
-  const activas = await mp.licitaciones.activas();
+  const [activas, copia] = await Promise.all([mp.licitaciones.activas(), mp.licitaciones.porEstado("activas")]);
+  afirmar(compartidas === 1 && activas.length === copia.length && activas !== copia, "se esperaba una sola petición compartida para activas");
   afirmar(activas.length > 0, "el listado de activas vino vacío");
   for (const l of activas.slice(0, 2)) {
     const d = await mp.licitaciones.porCodigo(l.codigo);
@@ -79,24 +92,28 @@ await paso(`v1 órdenes de ${ayer} + 1 detalle`, async () => {
 });
 
 await paso("v2 Compra Ágil página 1", async () => {
-  const p = await mp.compraAgil.pagina({}, 1);
-  afirmar(p.items.length > 0 && p.items.every((c) => c.tipo === "compra_agil"), "página 1 vacía o con otro tipo");
+  const p = await mp.compraAgil.pagina({ publicadoDesde: ayer, tamanoPagina: 10 }, 1);
+  if (p.totalResultados === 0 && !p.items.length) return { aviso: "sin publicaciones desde ayer" };
+  afirmar(p.items.length > 0 && p.items.every((c) => c.tipo === "compra_agil" && c.codigo), "página 1 vacía o con otro tipo");
   return `${p.totalResultados} resultados en ${p.totalPaginas} páginas`;
 });
 
 await paso(`sync de órdenes del ${domingo} (sin detalle) a storeArchivo`, async () => {
   const dir = mkdtempSync(join(tmpdir(), "mp-smoke-"));
   const store = await storeArchivo(join(dir, "store.json"));
-  const plan = await mp.sync.planificar({ desde: domingo, hasta: domingo, fuentes: ["ordenes"], detalle: false, store });
-  const r = await mp.sync.ejecutar(plan);
-  let guardados = 0;
-  for await (const _ of store.todos()) guardados++;
-  await store.cerrar?.();
-  afirmar(guardados === r.nuevos + r.actualizados, `guardó ${guardados} pero informó ${r.nuevos + r.actualizados}`);
-  afirmar((await store.cursor("ordenes")) === domingo, "el cursor no avanzó");
-  rmSync(dir, { recursive: true, force: true });
-  if (r.errores.length) return { aviso: `${r.errores.length} errores: ${r.errores[0]!.error}` };
-  return `${r.nuevos} nuevos, ${r.consultas} consultas`;
+  try {
+    const plan = await mp.sync.planificar({ desde: domingo, hasta: domingo, fuentes: ["ordenes"], detalle: false, store });
+    const r = await mp.sync.ejecutar(plan);
+    let guardados = 0;
+    for await (const _ of store.todos()) guardados++;
+    afirmar(guardados === r.nuevos + r.actualizados, `guardó ${guardados} pero informó ${r.nuevos + r.actualizados}`);
+    afirmar((await store.cursor("ordenes")) === domingo, "el cursor no avanzó");
+    if (r.errores.length) return { aviso: `${r.errores.length} errores: ${r.errores[0]!.error}` };
+    return `${r.nuevos} nuevos, ${r.consultas} consultas`;
+  } finally {
+    await store.cerrar?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 await paso(`conversorPorDefecto UF y USD del ${habil}`, async () => {
@@ -110,22 +127,7 @@ await paso(`conversorPorDefecto UF y USD del ${habil}`, async () => {
   return notas.join("; ");
 });
 
-/** Suma lo gastado al archivo de cuota que comparten la CLI y los scripts (~/.mercadopublico/cuota.json). */
-function sumarCuota(n: number) {
-  try {
-    const ruta = join(process.env.MERCADOPUBLICO_HOME ?? join(homedir(), ".mercadopublico"), "cuota.json");
-    const dia = new Date().toLocaleDateString("en-CA", { timeZone: "America/Santiago" });
-    const previa = existsSync(ruta) ? (JSON.parse(readFileSync(ruta, "utf8")) as { dia?: string; usadas?: number }) : {};
-    mkdirSync(join(ruta, ".."), { recursive: true });
-    writeFileSync(`${ruta}.tmp`, JSON.stringify({ dia, usadas: (previa.dia === dia ? (previa.usadas ?? 0) : 0) + n }));
-    renameSync(`${ruta}.tmp`, ruta);
-  } catch {
-    // sin cuenta persistente no se rompe el smoke
-  }
-}
-
-const usadas = mp.cuota.usadas;
-sumarCuota(usadas);
+await archivo.guardar();
 const fallas = filas.filter((f) => f.estado === "falla").length;
 console.log(
   [
@@ -133,9 +135,9 @@ console.log(
     "",
     `Fecha: ${new Date().toISOString()} · ${usadas}/${PRESUPUESTO} consultas`,
     "",
-    "| Paso | Estado | Consultas | Nota |",
-    "| --- | --- | --- | --- |",
-    ...filas.map((f) => `| ${f.paso} | ${f.estado} | ${f.consultas} | ${f.nota} |`),
+    "| Paso | Estado | Consultas | Tiempo (ms) | Nota |",
+    "| --- | --- | --- | --- | --- |",
+    ...filas.map((f) => `| ${f.paso} | ${f.estado} | ${f.consultas} | ${f.ms} | ${f.nota} |`),
     "",
     fallas ? `**${fallas} paso(s) con falla.**` : "Sin fallas.",
   ].join("\n"),

@@ -71,6 +71,7 @@
     "mcpb": "npm run build && node scripts/mcpb.mjs",
     "mutacion": "stryker run",
     "smoke": "node --experimental-strip-types scripts/smoke.ts",
+    "rendimiento": "npm run build && node scripts/rendimiento.mjs",
     "contrato": "node --experimental-strip-types scripts/contrato.ts",
     "fixtures:grabar": "node --experimental-strip-types scripts/contrato.ts --grabar",
     "changeset": "changeset",
